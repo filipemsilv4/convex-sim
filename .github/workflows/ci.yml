@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/sync-upstream.mjs --verify
+      - run: pnpm run check:slop
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Check built declarations under strict es2022/dom lib
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .tmp-dts-check' EXIT
+          mkdir -p .tmp-dts-check
+          cat <<'EOF' > .tmp-dts-check/check.ts
+          import { convexTest, defineTestApp, OccConflictError } from "convex-sim";
+          import type {
+            ProfileReport,
+            RaceResult,
+            TestConvex,
+            WorldSnapshot,
+          } from "convex-sim";
+          import type { TestConvex as DistTestConvex } from "../dist/index.js";
+          import { TransactionMetricsTracker } from "convex-sim/transactionMetrics";
+
+          export type _BuiltDeclarationCheck = [
+            typeof convexTest,
+            typeof defineTestApp,
+            typeof OccConflictError,
+            typeof TransactionMetricsTracker,
+            TestConvex<any>,
+            DistTestConvex<any>,
+            WorldSnapshot,
+            RaceResult,
+            ProfileReport,
+          ];
+          EOF
+          cat <<'EOF' > .tmp-dts-check/tsconfig.json
+          {
+            "compilerOptions": {
+              "noEmit": true,
+              "strict": true,
+              "skipLibCheck": false,
+              "module": "esnext",
+              "moduleResolution": "bundler",
+              "target": "es2022",
+              "lib": ["es2022", "dom"],
+              "types": []
+            },
+            "files": ["check.ts"]
+          }
+          EOF
+          pnpm exec tsc -p .tmp-dts-check/tsconfig.json
+      - run: pnpm test:node
+      - run: pnpm test:edge
+
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Download convex-local-backend oracle binary
+        run: |
+          TAG=$(node -p 'require("./UPSTREAM.json").upstream.oracle.release')
+          URL="https://github.com/get-convex/convex-backend/releases/download/${TAG}/convex-local-backend-x86_64-unknown-linux-gnu.zip"
+          mkdir -p .tmp/oracle
+          curl -fsSL "$URL" -o .tmp/oracle/backend.zip
+          unzip -o .tmp/oracle/backend.zip -d .tmp/oracle
+          chmod +x .tmp/oracle/convex-local-backend
+          echo "CONVEX_ORACLE_BIN=$PWD/.tmp/oracle/convex-local-backend" >> "$GITHUB_ENV"
+      - run: pnpm test:oracle

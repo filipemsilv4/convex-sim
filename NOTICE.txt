@@ -1,0 +1,22 @@
+convex-sim
+Copyright 2026 Filipe Silva
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This repository includes third-party works licensed under the Apache License,
+Version 2.0:
+
+- Conformance test files under convex/ synced from convex/convex-test
+  (https://github.com/convex/convex-test, Copyright 2024 Convex, Inc.),
+  tracked with exact commit SHAs and file SHA-256 hashes in UPSTREAM.json.
+- Adapted source portions from convex/convex-test
+  (https://github.com/convex/convex-test, Copyright 2024 Convex, Inc.) in:
+  - src/engine/transactionMetrics.ts
+  - src/engine/validators.ts
+  - src/harness/context.ts
+  - src/harness/fastCtx.ts
+  - src/harness/runtime.ts

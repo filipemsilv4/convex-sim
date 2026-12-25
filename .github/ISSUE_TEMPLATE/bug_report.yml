@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a crash, incorrect result, TypeScript error, or packaging issue in convex-sim.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in `convex-sim`. If this is specifically a behavioral difference compared to `convex-test` or `convex-local-backend`, please use the **Compatibility Mismatch** template instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Paste a minimal test snippet, schema, or link to a small reproduction repository.
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error output / stack trace
+      description: Paste the full Vitest or TypeScript output if applicable.
+      render: text
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Vitest environment
+      options:
+        - edge-runtime
+        - node
+        - Both node and edge-runtime
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: Install mode
+      options:
+        - "Alias (convex-test: npm:convex-sim)"
+        - "Direct install (convex-sim)"
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Environment versions
+      placeholder: |
+        convex-sim: 1.52.0
+        convex: 1.52.0
+        vitest: 3.2.4
+        node: 22.x
+        package manager: pnpm / npm / yarn / bun
+    validations:
+      required: true

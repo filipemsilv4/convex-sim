@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Compatibility Matrix
+    url: https://github.com/filipemsilv4/convex-sim/blob/main/COMPATIBILITY.md
+    about: Check supported Convex SDK versions, runtimes, and ecosystem packages.
+  - name: Defaults & Intentional Differences
+    url: https://github.com/filipemsilv4/convex-sim/blob/main/DEFAULTS.md
+    about: Review documented defaults, bug fixes, and differences vs stock convex-test@0.0.76.

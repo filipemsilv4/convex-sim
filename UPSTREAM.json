@@ -1,0 +1,441 @@
+{
+  "upstream": {
+    "convex": {
+      "version": "1.52.0",
+      "repository": "https://github.com/get-convex/convex-js"
+    },
+    "convexTest": {
+      "version": "0.0.76",
+      "tag": "v0.0.76",
+      "commit": "62c3a44a828988a17af1e980c54eaca7b32684d7",
+      "repository": "https://github.com/convex/convex-test",
+      "license": "Apache-2.0"
+    },
+    "oracle": {
+      "name": "convex-local-backend",
+      "release": "precompiled-2026-12-17-eff3605",
+      "repository": "https://github.com/get-convex/convex-backend",
+      "license": "FSL-1.1-Apache-2.0",
+      "usage": "Out-of-process CI differential correctness oracle only; zero code linked or copied."
+    }
+  },
+  "versioning": {
+    "scheme": "<convexMajor>.<convexMinor>.<ourPatch>",
+    "peerDependenciesConvex": "^1.46.0",
+    "distTags": [
+      "latest",
+      "convex-1.52",
+      "compat-convex-test-0.0.76"
+    ]
+  },
+  "syncedFiles": {
+    "convex/README.md": {
+      "sha256": "465fea90bca708e36b0c3ac25e3ef877881884b82a99a045d790253c1d41e9bc",
+      "upstreamSha256": "465fea90bca708e36b0c3ac25e3ef877881884b82a99a045d790253c1d41e9bc"
+    },
+    "convex/_generated/api.d.ts": {
+      "sha256": "510fdc85c27da1bc100fb338e392104b7c1306e6a20e95dc1de33f1ffe229d70",
+      "upstreamSha256": "510fdc85c27da1bc100fb338e392104b7c1306e6a20e95dc1de33f1ffe229d70"
+    },
+    "convex/_generated/api.js": {
+      "sha256": "f513058549831e85376f8d19cafaf2a4a770b6eb1b859fb371141f2c9dec0d70",
+      "upstreamSha256": "f513058549831e85376f8d19cafaf2a4a770b6eb1b859fb371141f2c9dec0d70"
+    },
+    "convex/_generated/dataModel.d.ts": {
+      "sha256": "db177073d16a4393c7a96bcdc3a2a904e88c2432d54d138ca7715cc431982c17",
+      "upstreamSha256": "db177073d16a4393c7a96bcdc3a2a904e88c2432d54d138ca7715cc431982c17"
+    },
+    "convex/_generated/server.d.ts": {
+      "sha256": "2b536ee08d434dd044efe0302aeaf4ccb00cd08af10c9f8c7bc7a6734e4aa49b",
+      "upstreamSha256": "2b536ee08d434dd044efe0302aeaf4ccb00cd08af10c9f8c7bc7a6734e4aa49b"
+    },
+    "convex/_generated/server.js": {
+      "sha256": "0cdd1d842b9458d8a6f2444c35eb9929312316a384ca76a4b1d964bedde8a6f2",
+      "upstreamSha256": "0cdd1d842b9458d8a6f2444c35eb9929312316a384ca76a4b1d964bedde8a6f2"
+    },
+    "convex/actions.test.ts": {
+      "sha256": "5f7c9963604ceb5d1ac8e8cfdaa3891aaddf7c45d74642729322fe2aa78506c9",
+      "upstreamSha256": "8c01ef95d673bd5fc205ee8e9ee89b2baf838fd8228c473a25822af09af2bf5b"
+    },
+    "convex/actions.ts": {
+      "sha256": "c87802ddfaa5d0f990a6567c840de3be6465aa48752f5ad368faacc805f5a5d2",
+      "upstreamSha256": "c87802ddfaa5d0f990a6567c840de3be6465aa48752f5ad368faacc805f5a5d2"
+    },
+    "convex/argumentsValidation.test.ts": {
+      "sha256": "48a2ec717266b66c2b79c2fe4d1e64d180fd5e3626e64f15210ef3fe517aed74",
+      "upstreamSha256": "f5d0ff6492c763f2b62bf9c50b20465628dbbd46738fb0519f691564ed40ed60"
+    },
+    "convex/argumentsValidation.ts": {
+      "sha256": "0f13b1f2b1234156d7f0064b55b0af883cb46be56cf14f63bbb2bcc650a7c8b4",
+      "upstreamSha256": "0f13b1f2b1234156d7f0064b55b0af883cb46be56cf14f63bbb2bcc650a7c8b4"
+    },
+    "convex/auditLogging.test.ts": {
+      "sha256": "3df893aa58c31292264491ece09ea93f4124629403ae39c86b30aa0248cf79a5",
+      "upstreamSha256": "f07ec2ed5d36f4998212d36321407e197f7026343f03006e9b6fd9e87dd4a15c"
+    },
+    "convex/auditLogging.ts": {
+      "sha256": "5bb11827f055e8c5f963b1f3a65231abb719b5b650b9f9d657504cf0b0be02e7",
+      "upstreamSha256": "5bb11827f055e8c5f963b1f3a65231abb719b5b650b9f9d657504cf0b0be02e7"
+    },
+    "convex/authentication.test.ts": {
+      "sha256": "607e301963dabe0635febeebaa53e47bcf10bce436c7778544f3d0b5666eb49f",
+      "upstreamSha256": "d46480bf651cd786ac930c8e68f46907ff20c0ba1634a09aa4e84e8b64eb9821"
+    },
+    "convex/authentication.ts": {
+      "sha256": "499846bc78d2b2b59a4ed61601e49e079dd48e425afd0c055084f8ba8407d184",
+      "upstreamSha256": "499846bc78d2b2b59a4ed61601e49e079dd48e425afd0c055084f8ba8407d184"
+    },
+    "convex/bandwidth.test.ts": {
+      "sha256": "2cce73262e0cd0370b88e0ac64b45e2b3b9acab2353c7a65af977e51ac26a238",
+      "upstreamSha256": "0f80fc2455c47d195e5110b1b4f5f22e9ff8b4fcecb2dfcb38fd2c37b6706685"
+    },
+    "convex/commitTs.test.ts": {
+      "sha256": "db2a626d79341438cd5e0ebd2588da3f8e5249fa12682f45445f0f09f1c789fe",
+      "upstreamSha256": "4a72f8aff8d01006dc4fb7a9b702aae9359ebf551c4dd44346ca7e616789a4e6"
+    },
+    "convex/commitTs.ts": {
+      "sha256": "b68bbef3423783018d41fb4838e3cd1c67fc407087f5f75dee1658c16a61b4d9",
+      "upstreamSha256": "b68bbef3423783018d41fb4838e3cd1c67fc407087f5f75dee1658c16a61b4d9"
+    },
+    "convex/component.ts": {
+      "sha256": "e11e9c55976633ad8bc1be5c00c3292b98f6b294be2b29de723c8854a1104f51",
+      "upstreamSha256": "e11e9c55976633ad8bc1be5c00c3292b98f6b294be2b29de723c8854a1104f51"
+    },
+    "convex/componentRegistration.test.ts": {
+      "sha256": "14abec6fd49d55031cd3dbb1d1d21e3aa467d9f64ba615f5e75c43e2d37e557d",
+      "upstreamSha256": "8c79264604067109e4e7a8d6d8b803241030a96cd1b48a659ab6c4fc3f840910"
+    },
+    "convex/components.test.ts": {
+      "sha256": "ee766d77b4018635e49a24ed279c0f376295515fb9233b259b803bed239b9976",
+      "upstreamSha256": "e5a6b77ebe838b1780d5cdd898e11fcb76dcf33d5bc04258d29549a3da2b657d"
+    },
+    "convex/convex.config.ts": {
+      "sha256": "e805ef2a5b51f50008463c9aa903104f08df5a29cc42e1f9fc8c75ecc47ec605",
+      "upstreamSha256": "e805ef2a5b51f50008463c9aa903104f08df5a29cc42e1f9fc8c75ecc47ec605"
+    },
+    "convex/convexError.test.ts": {
+      "sha256": "ed020b83cfba509ef77b74fa7a832b6204d99de204a2d0c12be8d0b1b72e50e3",
+      "upstreamSha256": "228bafacf0f824226228aba193e86bdf25a6bf7ab82e02e289132539a6a41a43"
+    },
+    "convex/convexError.ts": {
+      "sha256": "f032d7f3c263a03a23cb93414fb47106caf2bef14f19056289bd81091721a757",
+      "upstreamSha256": "f032d7f3c263a03a23cb93414fb47106caf2bef14f19056289bd81091721a757"
+    },
+    "convex/counter/component/_generated/api.ts": {
+      "sha256": "5bb0dc230bb83315fe102d5cfd29737deaf4997333a4f25b367cfcaa77972bdd",
+      "upstreamSha256": "5bb0dc230bb83315fe102d5cfd29737deaf4997333a4f25b367cfcaa77972bdd"
+    },
+    "convex/counter/component/_generated/component.ts": {
+      "sha256": "69f43395ad8bb19b17a39412a78720653b32fb50da47f538fc8ce7a0bde860ee",
+      "upstreamSha256": "69f43395ad8bb19b17a39412a78720653b32fb50da47f538fc8ce7a0bde860ee"
+    },
+    "convex/counter/component/_generated/dataModel.ts": {
+      "sha256": "db177073d16a4393c7a96bcdc3a2a904e88c2432d54d138ca7715cc431982c17",
+      "upstreamSha256": "db177073d16a4393c7a96bcdc3a2a904e88c2432d54d138ca7715cc431982c17"
+    },
+    "convex/counter/component/_generated/server.ts": {
+      "sha256": "8d2b4fd891734a1a2bdfc5002366e430f953186a769e88691cc0c2c1dc4be705",
+      "upstreamSha256": "8d2b4fd891734a1a2bdfc5002366e430f953186a769e88691cc0c2c1dc4be705"
+    },
+    "convex/counter/component/callbacks.ts": {
+      "sha256": "156e9bf24af25dddff34c001254d937f10b45e6217904db54eb5e2aca1916a79",
+      "upstreamSha256": "156e9bf24af25dddff34c001254d937f10b45e6217904db54eb5e2aca1916a79"
+    },
+    "convex/counter/component/convex.config.ts": {
+      "sha256": "3d5056428fe95f3da28c37190e5844bc16abef983dad7849a5c703e005d16681",
+      "upstreamSha256": "3d5056428fe95f3da28c37190e5844bc16abef983dad7849a5c703e005d16681"
+    },
+    "convex/counter/component/public.ts": {
+      "sha256": "b74c0b79dcb3db09d3e13a2e88812b41521a081d812b6c0571a9af204e23e115",
+      "upstreamSha256": "b74c0b79dcb3db09d3e13a2e88812b41521a081d812b6c0571a9af204e23e115"
+    },
+    "convex/counter/component/schema.ts": {
+      "sha256": "d681bd4833a540e3d0bf3e304baa21ebf29ea372e592fbedb681f47a30882df0",
+      "upstreamSha256": "d681bd4833a540e3d0bf3e304baa21ebf29ea372e592fbedb681f47a30882df0"
+    },
+    "convex/counter/component/signJwt.ts": {
+      "sha256": "a09ee4a82f53af1c484f14f7334328fcdf40885740f6900316068ef463d01164",
+      "upstreamSha256": "a09ee4a82f53af1c484f14f7334328fcdf40885740f6900316068ef463d01164"
+    },
+    "convex/counter/test.ts": {
+      "sha256": "f58560139b3569c3b46fe79dae4d1cb15887202f75302b1748cc7ad77a5eb6b4",
+      "upstreamSha256": "c6a1dcc3d54a3e493181705d18e0bb1608fca967d1863e5efeaee4e6b9fe5481"
+    },
+    "convex/defineTestApp.test.ts": {
+      "sha256": "fccb0c2a453e2cc396b6abacfceddf3d75d3bfd9261aa1572d36316cca258c43",
+      "upstreamSha256": "a61d9d59e82d5a27a172e8d9043a019cea8f658cb3113eb49bcd2453897f36e3"
+    },
+    "convex/documentSize.test.ts": {
+      "sha256": "e2d4e3ef1d9fe522ba15677540f3d1ce200d6f4649cd9899e7606140d80cc264",
+      "upstreamSha256": "7941e9e4d945d961a4798023ed6c7713807534a032552b9c8c417994b8ca4ad8"
+    },
+    "convex/explicitTableNames.test.ts": {
+      "sha256": "23622ec9a786042dd1df6c17158589e7bdd8b77b0dd6702508088ebaa5578991",
+      "upstreamSha256": "17d5e6e702034c4260f6edabdc842046be6a0d7ed8ab4785280417b8bc726b90"
+    },
+    "convex/explicitTableNames.ts": {
+      "sha256": "0a33c54ee57a0d90325bdd3acf6b9e36e79910b57196262dc6923a8de55e9fc7",
+      "upstreamSha256": "0a33c54ee57a0d90325bdd3acf6b9e36e79910b57196262dc6923a8de55e9fc7"
+    },
+    "convex/filters.test.ts": {
+      "sha256": "be5c5d9730a1f978192198a12e5a03fe0c4ee92c0661d26b6d5110688fe1eaa1",
+      "upstreamSha256": "b0afc36afa8b726f3f0a23978f57f7719dce1192b510740876ea2c969efcfbe8"
+    },
+    "convex/functionValidator.test.ts": {
+      "sha256": "2c7bb9af3fd7b1b532eef542aa6fcddd75af1763e86a51513e28f61ad2345804",
+      "upstreamSha256": "26ae47dc07d354d484f5fa90f5d14aaad4064218d69b474015a958f04bf521fa"
+    },
+    "convex/functionValidator.ts": {
+      "sha256": "34f9e26f783270227407574b763e3d49fd487bb60ef3080dabc893a25e42225d",
+      "upstreamSha256": "34f9e26f783270227407574b763e3d49fd487bb60ef3080dabc893a25e42225d"
+    },
+    "convex/futureReferences.test.ts": {
+      "sha256": "46e3c844ad07fcd08e368e0a135586932223a2c39ee81b11839ff9ef433b3711",
+      "upstreamSha256": "96e7b5c1324cec8479321d5b8f18f660bcaa201f297aa6512232c61680f94083"
+    },
+    "convex/getDeploymentMetadata.test.ts": {
+      "sha256": "6878426ab47c0f4f727d140ef8fadce823c5ceb4a75a208877eb2528d7e2e636",
+      "upstreamSha256": "e137b83ceceef8fb6d2a939a4222ceff7addc5e3d4ea4cc63206354a78682479"
+    },
+    "convex/getDeploymentMetadata.ts": {
+      "sha256": "ab5202b6b9a42fd87c18d176450fff7192616f71f4e6862d39bef4776daa5ba8",
+      "upstreamSha256": "ab5202b6b9a42fd87c18d176450fff7192616f71f4e6862d39bef4776daa5ba8"
+    },
+    "convex/getFunctionMetadata.test.ts": {
+      "sha256": "8715e8813e0251ea0f92a8c83fa9d4f0a090313c584b2e89d9bed373e668c207",
+      "upstreamSha256": "15708ca3263190b65a641d640c652fe2b6deb767b8f18a3a3c87649775ddbbfa"
+    },
+    "convex/getFunctionMetadata.ts": {
+      "sha256": "35ee7f19f53da2a0fc0a8a6294a3c46e9134c31fce3332fe01c1167c60585f8e",
+      "upstreamSha256": "35ee7f19f53da2a0fc0a8a6294a3c46e9134c31fce3332fe01c1167c60585f8e"
+    },
+    "convex/getSnapshotTs.test.ts": {
+      "sha256": "8f255e92debc89bd71d3d4be6de2010ea6ff62a0ed7ebb6db160545b608b4f89",
+      "upstreamSha256": "4ec6c2cd9362fc2b70d20d6d35be5d00f7995b952c08aaeb5c98d132f572bb60"
+    },
+    "convex/getSnapshotTs.ts": {
+      "sha256": "ec4b595c9e6738a69cb38fca464dc349e4e22ddbe33acad392a8ded97f49cbcd",
+      "upstreamSha256": "ec4b595c9e6738a69cb38fca464dc349e4e22ddbe33acad392a8ded97f49cbcd"
+    },
+    "convex/globalAccessors.test.ts": {
+      "sha256": "a985e29d4fc99bc1befb5bedf7550bdc76351aea884aba1232dd63ddd028fd6e",
+      "upstreamSha256": "ffaae4c4fe737e79f982ebcc4e81ddfb17c141e74a5b2fc93bb31e234ceb9570"
+    },
+    "convex/globalDescriptors.test.ts": {
+      "sha256": "c440486be8b359976e270dc1e8e7293077bad3628a812baa69756e10c277b24d",
+      "upstreamSha256": "392d0bba740da154d0d21b73e254063ca8f380268b8b652b8a5b6a234a616f63"
+    },
+    "convex/globalMocks.test.ts": {
+      "sha256": "8248ee5064aa9342fe33ea9625438ebbb19a2b92f6f111ec873c1bf835bb9542",
+      "upstreamSha256": "c43b1c358b5e9112e1712c6bcd163fa2beef0c9b8952ca3084635485a06ae541"
+    },
+    "convex/globals.test.ts": {
+      "sha256": "8590593d3d822b40e76718b6953d2dcb4dbf667e7d1c2b1de234fd7ed816a704",
+      "upstreamSha256": "3921034b5095751da5d5dc14ca76bfa19c74e56e14a252a7d3245aaa5b0b665a"
+    },
+    "convex/globals.ts": {
+      "sha256": "be287305cade3175035cd1b0e4be65bb90fb1ee171f21d5c640b46e7f63cb7e3",
+      "upstreamSha256": "be287305cade3175035cd1b0e4be65bb90fb1ee171f21d5c640b46e7f63cb7e3"
+    },
+    "convex/helpers.test.ts": {
+      "sha256": "5d526bd0b95a4515bf06addc7f3ceb1ad933c940e73701a2b6414ba6de0edf69",
+      "upstreamSha256": "cd60cc04640476e848098e49c050a31a6e33f39590deba909ea63c7575fa6377"
+    },
+    "convex/helpers.ts": {
+      "sha256": "16334a9566a810443e8e2d64d30b495d843f01817f14d6ce301620a6882e03f4",
+      "upstreamSha256": "16334a9566a810443e8e2d64d30b495d843f01817f14d6ce301620a6882e03f4"
+    },
+    "convex/http.test.ts": {
+      "sha256": "5fa6481dc6197224b6e7875dcf0b579f800c0d1249b955bb4512e3f49515615f",
+      "upstreamSha256": "84cf1c944763ee18eabf3b59ed7f0ddca78b12943da7fbd093bf484257f73d0a"
+    },
+    "convex/http.ts": {
+      "sha256": "c2221877227df0bfaf003a43de9d46606c623e7a0ae78d0079ce15abf4954bc1",
+      "upstreamSha256": "c2221877227df0bfaf003a43de9d46606c623e7a0ae78d0079ce15abf4954bc1"
+    },
+    "convex/indexes.test.ts": {
+      "sha256": "57fa2ce152be7b5b93069d46edf72e0876f2dc924e430c570702afd6a9bc9b85",
+      "upstreamSha256": "c9ba08c93935d0631721d2d1b142fe87c67af54544c040f93dd8985460bbdd23"
+    },
+    "convex/inlineFunctions.test.ts": {
+      "sha256": "91313c10bf467a1907b1a3d2b4ca23145e55c73f46a12161e114457f0d5a2995",
+      "upstreamSha256": "25571ba2981b79ab1c697f65f345e60e4263693109ec4650f93bb1fc0fd7b294"
+    },
+    "convex/messages.test.ts": {
+      "sha256": "1efac4c0f3c88844a83c6ee79ddbe049801aeae1dab78b4f0346ed4034ceed58",
+      "upstreamSha256": "bab8a1cd9b64843e0f01b8a477118bcd2b4daf48199e84334be739a5105e9b82"
+    },
+    "convex/messages.ts": {
+      "sha256": "501f31f03fce1dadd1ca3eeb28e6392f64442fe5682b9e90fb04eda56d35b1b3",
+      "upstreamSha256": "501f31f03fce1dadd1ca3eeb28e6392f64442fe5682b9e90fb04eda56d35b1b3"
+    },
+    "convex/missingComponents.test.ts": {
+      "sha256": "05355d37c728e8f89bb07bf8ffd7f3db3970b03e7ba3f0340a6cbfc5e896ece0",
+      "upstreamSha256": "914e54f03528f5efa1da103423bbcac55c4406386a745f3f1e83341db90a5e0d"
+    },
+    "convex/modulesRoot.test.ts": {
+      "sha256": "00deb335f01b5cc6ba88e6306ef5e337e48422fa5a87cac66e7af20475843732",
+      "upstreamSha256": "09adefe512403611c0111f3a472c64ba9563b0ab43f71553ce785c5548241e18"
+    },
+    "convex/mutations.test.ts": {
+      "sha256": "400c329c4a5ea448af73c08fcb5f07d91c419cadeed04dd1f9284bcb40c75ab2",
+      "upstreamSha256": "f3b01f5ea63ccca0a76bde7e876ca9e872ddf9d703b149b389747190789b2867"
+    },
+    "convex/mutations.ts": {
+      "sha256": "6d341e4ec6f3fea3a1de269a341d20a1469cd6e88f76acc89fe7847ea8ef2620",
+      "upstreamSha256": "6d341e4ec6f3fea3a1de269a341d20a1469cd6e88f76acc89fe7847ea8ef2620"
+    },
+    "convex/nestedLimits.test.ts": {
+      "sha256": "4884e1fcdecb3d913e8326b9aa3357ca8c9e3f8846314f35fc4d27ff195622cb",
+      "upstreamSha256": "d1d55f314a1edf2ed98688bcf1f5efa2d887dd634dab9b70612d4bafbb618af9"
+    },
+    "convex/nestedLimits.ts": {
+      "sha256": "c0d6696676110719696ad2931f2072a4d21e6bb1c21645e81686925b0dd71808",
+      "upstreamSha256": "c0d6696676110719696ad2931f2072a4d21e6bb1c21645e81686925b0dd71808"
+    },
+    "convex/pagination.test.ts": {
+      "sha256": "1eb451d97f8cfc372ffda0b396cddb4933f6940027ba67712d2c0cbed8bde741",
+      "upstreamSha256": "fb2d8b6c5de334d7cc76d12b10b6a71b46baed95e3b4b63f3c7c0e77b67d68ab"
+    },
+    "convex/pagination.ts": {
+      "sha256": "83e7d16945cd109ec57d8a61e9c0dac5b12e40647d7fc6b051feb05d44aee403",
+      "upstreamSha256": "83e7d16945cd109ec57d8a61e9c0dac5b12e40647d7fc6b051feb05d44aee403"
+    },
+    "convex/paginationAccounting.test.ts": {
+      "sha256": "5520e8e32d12e1ab5716fc6989dbc558eb6f16e0a1c238795f7ee831182ffb93",
+      "upstreamSha256": "6ab96b0f64dc73f0086e5c437319721f11e2a5ec525e33cd039c6c6e5d3cb4d0"
+    },
+    "convex/queries.test.ts": {
+      "sha256": "ccb0253a113e23702781ce6ede5ad66a30e784ea8642a58a941b021eca8e9ab7",
+      "upstreamSha256": "5251f959c86550c3f1f873e4ad2d8638213e1bad0982dba73603dad9b943e00a"
+    },
+    "convex/queries.ts": {
+      "sha256": "1323967e0aca3449bd93bd8e5613826cd106155029a0390c72e5f155b3ec9370",
+      "upstreamSha256": "1323967e0aca3449bd93bd8e5613826cd106155029a0390c72e5f155b3ec9370"
+    },
+    "convex/recordValidation.test.ts": {
+      "sha256": "60ab06fd44b437ab3b4160dec927919d90d9d2a3780c1f4b9719adc47163448b",
+      "upstreamSha256": "99e58cd38dcd579a81fe47c9512442647ab386b4913b45cc6288f88e8101de42"
+    },
+    "convex/requestMetadata.test.ts": {
+      "sha256": "c6e50f503bf49969c322397337758b605603c7df06f1782b5f1d14960f15e34a",
+      "upstreamSha256": "eb0d332945fb7dc53d47fe0eb47f5e23a78e65ac85fe274f387941e04794e406"
+    },
+    "convex/requestMetadata.ts": {
+      "sha256": "00e379420a7a278ba756348c368353b5fd5342fe09ea9527e2a01994aaab0c6d",
+      "upstreamSha256": "00e379420a7a278ba756348c368353b5fd5342fe09ea9527e2a01994aaab0c6d"
+    },
+    "convex/requestMetadataNode.ts": {
+      "sha256": "cece633b4f608887c522d011edc4abd83c5d1f547b84077fd7bcb94df6717ef0",
+      "upstreamSha256": "cece633b4f608887c522d011edc4abd83c5d1f547b84077fd7bcb94df6717ef0"
+    },
+    "convex/returnsValidation.test.ts": {
+      "sha256": "9aeb5057dd36344c1cffcb8c81328c51c426646ef947f5549a947cd0ba9ec580",
+      "upstreamSha256": "1c29dba26d5d26b92235d27f7b555d4b01b12f0c8c455e28ae68e8f0b450d6df"
+    },
+    "convex/returnsValidation.ts": {
+      "sha256": "d13d2d6f704d98bcc3e82ebf308be2ac03b0cfec074a48a3242cd5432efd8cfe",
+      "upstreamSha256": "d13d2d6f704d98bcc3e82ebf308be2ac03b0cfec074a48a3242cd5432efd8cfe"
+    },
+    "convex/runtime.test.ts": {
+      "sha256": "5b66f187b012f5cb21a3f0cdecaa9c73db47eead29723118ad418200c43a958b",
+      "upstreamSha256": "7121c4ccd153fae7b49c788eacd1907566f425aeab3c5bdf9405eda93bd1712f"
+    },
+    "convex/scheduler.test.ts": {
+      "sha256": "ebba97ac0dfc255cf116a300106580fdfd56bc2a49d2774c2e0d25638f312456",
+      "upstreamSha256": "2e3d338e78b4ea9fa4d2edce6c10ce31c0d4071df14d82719e449efe6f577147"
+    },
+    "convex/scheduler.ts": {
+      "sha256": "cefb7871949df1a5736790b360d2e20b416158bb7425d9099033915440a2fa37",
+      "upstreamSha256": "cefb7871949df1a5736790b360d2e20b416158bb7425d9099033915440a2fa37"
+    },
+    "convex/schedulerModuleLoad.test.ts": {
+      "sha256": "893129fcdceef22d158a8b172b0d4e370fb10e63097abb926ffca5e86337e636",
+      "upstreamSha256": "8cd4acb6631a80ab587a73c5d32f46c34290bb09f490f07623992a8362069eca"
+    },
+    "convex/schema.test.ts": {
+      "sha256": "dc5ecc6345da5d44e593a30a02663c392f805aefe8cb1503dd44fcb66dcc1e84",
+      "upstreamSha256": "1df1b58830ffc01983fed3d1c6c948df514e98c0d1d531aac562517815c883f3"
+    },
+    "convex/schema.ts": {
+      "sha256": "208b5fe9532022c6ef7cca33d8c1ffecd857d892b6181ef57bc3514d731a4219",
+      "upstreamSha256": "208b5fe9532022c6ef7cca33d8c1ffecd857d892b6181ef57bc3514d731a4219"
+    },
+    "convex/schemaValidation.test.ts": {
+      "sha256": "1d7355b9bbbeca77338f881eecc25060e48e53d3c7f30d01a991c5a6898d8074",
+      "upstreamSha256": "60c48c6a76ff4d24bc593bebe454cfe69b235b113aa19d29faed8413ee0e19e1"
+    },
+    "convex/searchFilterEq.test.ts": {
+      "sha256": "bf80527757e282760f15bb0c0c8f8ef7a483fe8a228d96fbd98ba799cec024a4",
+      "upstreamSha256": "bee3c05c909df27c2049ffdbfaa8f337e5fbdabc4116087d8e1c72832eb7d862"
+    },
+    "convex/selfCancellation.test.ts": {
+      "sha256": "c31a3b5f35bba090ed347e34482884a626b61070f9afdc453da9502c8ef7b566",
+      "upstreamSha256": "3f716ff77ced856fd369375d2859d6e3a8bc18279a34bac9c29abf2b79c239f4"
+    },
+    "convex/services.test.ts": {
+      "sha256": "08071c84198dbb9c3529cba81c0d820fae4d72ef7e57bdee1d96725b94ef901c",
+      "upstreamSha256": "400db59878b36ee2efdbc9e99a52a4fc946d02354152b479553b339533f39006"
+    },
+    "convex/signJwt.test.ts": {
+      "sha256": "46d8bc3094d7aef20926d38cbe8b509c78d9ba88bdaf18a11cf05bc90ef2f6ad",
+      "upstreamSha256": "5a804c5964e0a69d0ff005b4aa6ff75b06133b4a4bfabdb3bdf1aa5a6cb399a5"
+    },
+    "convex/signJwt.ts": {
+      "sha256": "6502dab3c06fe78c87cbfc42034ab0fd4b193beb1e192b66640533256120b844",
+      "upstreamSha256": "6502dab3c06fe78c87cbfc42034ab0fd4b193beb1e192b66640533256120b844"
+    },
+    "convex/storage.test.ts": {
+      "sha256": "25e09c1d84e2a6c0252818f08734c8fda826577e3f372e0ce4e79e394ad7bdd3",
+      "upstreamSha256": "920b8240dea1b729a813e39bd9629c519a68803b6b9cd4a0b035b69ec99e6721"
+    },
+    "convex/storage.ts": {
+      "sha256": "aacdd95702a4cd4e5cb42da228c5424a1bdbb3b9842f929c47ab3a9facf614c8",
+      "upstreamSha256": "aacdd95702a4cd4e5cb42da228c5424a1bdbb3b9842f929c47ab3a9facf614c8"
+    },
+    "convex/storageLimits.test.ts": {
+      "sha256": "0e577a7b2fb78acf325f5501b18483f2b82b442ad4fa4347d09641809fdef171",
+      "upstreamSha256": "642f960bef6f0db8540b3fa6b1b5029b93c5cd2e940bc475ecff10525b6723c6"
+    },
+    "convex/tableScan.test.ts": {
+      "sha256": "4841623ef3477ce5edd1b63f5c3be7d4de5b2f55c4b762dc30af7b34b272817a",
+      "upstreamSha256": "ceef85057c2142d5cdefc2c114641abf518aaa08cd575be53acc76904ad0dfb5"
+    },
+    "convex/textSearch.test.ts": {
+      "sha256": "2f88f842a47326eceb40e1506e4253f351e6c0d1c39125310881faee4ce41ad5",
+      "upstreamSha256": "cbfd66477c9beb8aacd5ba168ade9f6b50b6f9205c17c9f77b862ae52016bf99"
+    },
+    "convex/textSearch.ts": {
+      "sha256": "717705839ebbfdca609ce41a8f310c433df76813f18094c872c7fe005a650319",
+      "upstreamSha256": "717705839ebbfdca609ce41a8f310c433df76813f18094c872c7fe005a650319"
+    },
+    "convex/textSearchLimits.test.ts": {
+      "sha256": "9df2b5e47765244034331cc1cebc8f557596495063ead3a3c2efa64c190a91c0",
+      "upstreamSha256": "144d7b97693c14cc2249e11087a9d595fc071e2c9c7f734c38bba063aecd59fa"
+    },
+    "convex/time.test.ts": {
+      "sha256": "7ec0c799a73c002101d38837e9c422485502a2e9570bfea049d3b081f7cd9837",
+      "upstreamSha256": "f5fafa8217405dad75cdeb50afd92aef543f36b058652834703ce82a570be1e4"
+    },
+    "convex/tsconfig.json": {
+      "sha256": "0a62ab364f8a4003bc588f08ece140c00263c5abc23b3de11ea90638c9cf83ab",
+      "upstreamSha256": "0a62ab364f8a4003bc588f08ece140c00263c5abc23b3de11ea90638c9cf83ab"
+    },
+    "convex/typeAssignability.test.ts": {
+      "sha256": "bacac2b64265ade5cbc6954465181de2cdd0e5ae25fe895c616f9a162b85c878",
+      "upstreamSha256": "d130f500a49635a0788afef9b7fe37fa6ab3e5e72b85d20d17f9c97b0d92742c"
+    },
+    "convex/vectorSearch.test.ts": {
+      "sha256": "2d497578a9e168e88f0bb94d2828992e22cb1871f785df9da9a91218e12e3ad7",
+      "upstreamSha256": "35bd3b3ac1d48818a1d58975ba73249a57f6cdcdcc0808397ad92623d49a8cb0"
+    },
+    "convex/vectorSearch.ts": {
+      "sha256": "e444a43257ad93ee4211970b11d5bab34859d50c0dbfa55340dea002c213f371",
+      "upstreamSha256": "e444a43257ad93ee4211970b11d5bab34859d50c0dbfa55340dea002c213f371"
+    },
+    "convex/withIndexUndefined.test.ts": {
+      "sha256": "a2ffa76bfdec0b4b1dcb2413f6afd72703e8b5876a41ef17a70fd7b7ead50229",
+      "upstreamSha256": "b71931db840d41609b0b93512e0f3dc2b32221c90c7904f33286d0d780390f0c"
+    }
+  }
+}

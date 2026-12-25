@@ -1,0 +1,78 @@
+name: Compatibility Mismatch
+description: Report a behavioral or typing difference compared to stock convex-test or convex-local-backend.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when `convex-sim` behaves differently from stock `convex-test` or real `convex-local-backend` / Convex Cloud.
+        Please check [DEFAULTS.md](https://github.com/filipemsilv4/convex-sim/blob/main/DEFAULTS.md) first to verify the difference is not one of the documented bug fixes and differences vs `convex-test@0.0.76`.
+  - type: dropdown
+    id: baseline
+    attributes:
+      label: Baseline compared against
+      options:
+        - "convex-local-backend / Convex Cloud"
+        - "Stock convex-test"
+        - "Both convex-test and convex-local-backend"
+        - "TypeScript types (vitest --typecheck / tsc)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature area
+      options:
+        - Queries / Indexes / Filters / Pagination
+        - Mutations / Schema validation / Transaction limits
+        - Actions / HTTP Actions / Storage
+        - Scheduler / Timers / Virtual Clock
+        - Components / Module discovery
+        - Snapshots / Fork / OCC Race / Profiler
+        - Global wrappers / Subpath exports
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Provide a self-contained schema + query/mutation/test that triggers the mismatch.
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: convex_sim_behavior
+    attributes:
+      label: Behavior in convex-sim
+      description: What did convex-sim return or throw?
+    validations:
+      required: true
+  - type: textarea
+    id: baseline_behavior
+    attributes:
+      label: Behavior in stock convex-test or convex-local-backend
+      description: What did the baseline return or throw?
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Environment versions
+      placeholder: |
+        convex-sim: 1.52.0
+        convex: 1.52.0
+        stock convex-test: 0.0.76
+        vitest: 3.2.4
+        node: 22.x
+        runtime: edge-runtime / node
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I checked DEFAULTS.md and confirmed this is not one of the documented intentional differences.
+          required: true

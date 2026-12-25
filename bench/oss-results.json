@@ -1,0 +1,1574 @@
+{
+  "env": {
+    "timestamp": "2026-12-25T23:10:55.040Z",
+    "nodeVersion": "v24.18.0",
+    "platform": "darwin-arm64",
+    "osRelease": "27.2.0",
+    "cpuModel": "Apple M1 Pro",
+    "cpuCores": 10,
+    "totalMemoryGb": 16,
+    "convexSimVersion": "1.52.0",
+    "convexTestTargetVersion": "0.0.76",
+    "warmups": 1,
+    "timedRuns": 3,
+    "executionMode": "sequential-single-repo"
+  },
+  "repos": [
+    {
+      "repo": "agent",
+      "github": "get-convex/agent",
+      "packageName": "@convex-dev/agent",
+      "sha": "f0eb948",
+      "fullSha": "f0eb948d35194b8fb7404799708b2caaad781188",
+      "pinnedConvexTestVersion": "0.0.75",
+      "convexVersion": "1.51.0",
+      "vitestVersion": "5.0.5",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 70,
+            "failed": 0,
+            "skipped": 0,
+            "total": 70
+          },
+          "tests": {
+            "passed": 1393,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1393
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 70,
+            "failed": 0,
+            "skipped": 0,
+            "total": 70
+          },
+          "tests": {
+            "passed": 1393,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1393
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 70,
+            "failed": 0,
+            "skipped": 0,
+            "total": 70
+          },
+          "tests": {
+            "passed": 1393,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1393
+          },
+          "wallMsMedian": 15641.89,
+          "wallMsSamples": [
+            15641.89,
+            16102.74,
+            14491.57
+          ],
+          "testsMsMedian": 105930,
+          "testsMsSamples": [
+            105930,
+            109398,
+            96653
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 70,
+            "failed": 0,
+            "skipped": 0,
+            "total": 70
+          },
+          "tests": {
+            "passed": 1393,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1393
+          },
+          "wallMsMedian": 9962.68,
+          "wallMsSamples": [
+            9323.85,
+            13029.37,
+            9962.68
+          ],
+          "testsMsMedian": 50660,
+          "testsMsSamples": [
+            45783,
+            53646,
+            50660
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.57,
+          "tests": 2.09
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.57,
+          "tests": 2.09
+        }
+      },
+      "hotspot": {
+        "file": "src/vercel/client/durable.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 90,
+            "failed": 0,
+            "skipped": 0,
+            "total": 90
+          },
+          "wallMsMedian": 8133.65,
+          "wallMsSamples": [
+            8133.65,
+            8163.32,
+            8101.38
+          ],
+          "testsMsMedian": 7391,
+          "testsMsSamples": [
+            7392,
+            7391,
+            7385
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 90,
+            "failed": 0,
+            "skipped": 0,
+            "total": 90
+          },
+          "wallMsMedian": 2012.23,
+          "wallMsSamples": [
+            2053.86,
+            1999.34,
+            2012.23
+          ],
+          "testsMsMedian": 1270,
+          "testsMsSamples": [
+            1311,
+            1268,
+            1270
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 4.04,
+          "tests": 5.82
+        },
+        "speedupVsBaseline076": {
+          "wall": 4.04,
+          "tests": 5.82
+        }
+      }
+    },
+    {
+      "repo": "aggregate",
+      "github": "get-convex/aggregate",
+      "packageName": "@convex-dev/aggregate",
+      "sha": "fcf1832",
+      "fullSha": "fcf18321d060f74eae15cc132809240d50b44bbf",
+      "pinnedConvexTestVersion": "0.0.76",
+      "convexVersion": "1.52.0",
+      "vitestVersion": "5.1.2",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 128,
+            "failed": 0,
+            "skipped": 0,
+            "total": 128
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 128,
+            "failed": 0,
+            "skipped": 0,
+            "total": 128
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 128,
+            "failed": 0,
+            "skipped": 0,
+            "total": 128
+          },
+          "wallMsMedian": 2333.64,
+          "wallMsSamples": [
+            2289.43,
+            2506.39,
+            2333.64
+          ],
+          "testsMsMedian": 2437,
+          "testsMsSamples": [
+            2322,
+            2444,
+            2437
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 128,
+            "failed": 0,
+            "skipped": 0,
+            "total": 128
+          },
+          "wallMsMedian": 1418.19,
+          "wallMsSamples": [
+            1418.19,
+            1394.34,
+            1442.94
+          ],
+          "testsMsMedian": 1180,
+          "testsMsSamples": [
+            1113,
+            1181,
+            1180
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.65,
+          "tests": 2.07
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.65,
+          "tests": 2.07
+        }
+      },
+      "hotspot": {
+        "file": "src/component/worker.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 43,
+            "failed": 0,
+            "skipped": 0,
+            "total": 43
+          },
+          "wallMsMedian": 1930.68,
+          "wallMsSamples": [
+            1930.68,
+            1944.57,
+            1922.37
+          ],
+          "testsMsMedian": 1292,
+          "testsMsSamples": [
+            1269,
+            1294,
+            1292
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 43,
+            "failed": 0,
+            "skipped": 0,
+            "total": 43
+          },
+          "wallMsMedian": 1555.9,
+          "wallMsSamples": [
+            1555.9,
+            1461.04,
+            1580.29
+          ],
+          "testsMsMedian": 712,
+          "testsMsSamples": [
+            813,
+            712,
+            564
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.24,
+          "tests": 1.81
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.24,
+          "tests": 1.81
+        }
+      }
+    },
+    {
+      "repo": "rag",
+      "github": "get-convex/rag",
+      "packageName": "@convex-dev/rag",
+      "sha": "9262dbc",
+      "fullSha": "9262dbc0a9218d8ac1fce28dafcf15a359fae5e0",
+      "pinnedConvexTestVersion": "0.0.76",
+      "convexVersion": "1.51.2",
+      "vitestVersion": "5.1.2",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 10,
+            "failed": 0,
+            "skipped": 0,
+            "total": 10
+          },
+          "tests": {
+            "passed": 119,
+            "failed": 0,
+            "skipped": 0,
+            "total": 119
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 10,
+            "failed": 0,
+            "skipped": 0,
+            "total": 10
+          },
+          "tests": {
+            "passed": 119,
+            "failed": 0,
+            "skipped": 0,
+            "total": 119
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 10,
+            "failed": 0,
+            "skipped": 0,
+            "total": 10
+          },
+          "tests": {
+            "passed": 119,
+            "failed": 0,
+            "skipped": 0,
+            "total": 119
+          },
+          "wallMsMedian": 10516.48,
+          "wallMsSamples": [
+            10551.67,
+            10516.48,
+            9626.09
+          ],
+          "testsMsMedian": 9547,
+          "testsMsSamples": [
+            10017,
+            9547,
+            9305
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 10,
+            "failed": 0,
+            "skipped": 0,
+            "total": 10
+          },
+          "tests": {
+            "passed": 119,
+            "failed": 0,
+            "skipped": 0,
+            "total": 119
+          },
+          "wallMsMedian": 6505.28,
+          "wallMsSamples": [
+            6505.28,
+            6283.73,
+            7538.48
+          ],
+          "testsMsMedian": 5614,
+          "testsMsSamples": [
+            4533,
+            6171,
+            5614
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.62,
+          "tests": 1.7
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.62,
+          "tests": 1.7
+        }
+      },
+      "hotspot": {
+        "file": "src/client/index.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 14,
+            "failed": 0,
+            "skipped": 0,
+            "total": 14
+          },
+          "wallMsMedian": 22508.76,
+          "wallMsSamples": [
+            9963.62,
+            28524.16,
+            22508.76
+          ],
+          "testsMsMedian": 13135,
+          "testsMsSamples": [
+            8448,
+            27192,
+            13135
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 14,
+            "failed": 0,
+            "skipped": 0,
+            "total": 14
+          },
+          "wallMsMedian": 8175.16,
+          "wallMsSamples": [
+            6365.23,
+            8219.34,
+            8175.16
+          ],
+          "testsMsMedian": 4881,
+          "testsMsSamples": [
+            2975,
+            4881,
+            5772
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 2.75,
+          "tests": 2.69
+        },
+        "speedupVsBaseline076": {
+          "wall": 2.75,
+          "tests": 2.69
+        }
+      }
+    },
+    {
+      "repo": "better-auth",
+      "github": "get-convex/better-auth",
+      "packageName": "@convex-dev/better-auth",
+      "sha": "e6bbde4",
+      "fullSha": "e6bbde4ee1498c298799976919d9efbf1a09e723",
+      "pinnedConvexTestVersion": "0.0.76",
+      "convexVersion": "1.51.2",
+      "vitestVersion": "4.1.5",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 25,
+            "failed": 0,
+            "skipped": 0,
+            "total": 25
+          },
+          "tests": {
+            "passed": 460,
+            "failed": 0,
+            "skipped": 40,
+            "total": 500
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 25,
+            "failed": 0,
+            "skipped": 0,
+            "total": 25
+          },
+          "tests": {
+            "passed": 460,
+            "failed": 0,
+            "skipped": 40,
+            "total": 500
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 25,
+            "failed": 0,
+            "skipped": 0,
+            "total": 25
+          },
+          "tests": {
+            "passed": 460,
+            "failed": 0,
+            "skipped": 40,
+            "total": 500
+          },
+          "wallMsMedian": 6036.18,
+          "wallMsSamples": [
+            8060.76,
+            6036.18,
+            5376.51
+          ],
+          "testsMsMedian": 16791,
+          "testsMsSamples": [
+            26924,
+            16791,
+            13175
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 25,
+            "failed": 0,
+            "skipped": 0,
+            "total": 25
+          },
+          "tests": {
+            "passed": 460,
+            "failed": 0,
+            "skipped": 40,
+            "total": 500
+          },
+          "wallMsMedian": 3475.85,
+          "wallMsSamples": [
+            3475.85,
+            3589.73,
+            3388.99
+          ],
+          "testsMsMedian": 9047,
+          "testsMsSamples": [
+            8875,
+            9387,
+            9047
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.74,
+          "tests": 1.86
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.74,
+          "tests": 1.86
+        }
+      },
+      "hotspot": {
+        "file": "src/client/adapter.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 148,
+            "failed": 0,
+            "skipped": 33,
+            "total": 181
+          },
+          "wallMsMedian": 2604.01,
+          "wallMsSamples": [
+            2872.22,
+            2604.01,
+            2425.15
+          ],
+          "testsMsMedian": 1548,
+          "testsMsSamples": [
+            1784,
+            1548,
+            1437
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 148,
+            "failed": 0,
+            "skipped": 33,
+            "total": 181
+          },
+          "wallMsMedian": 1628.6,
+          "wallMsSamples": [
+            1626.98,
+            1628.6,
+            1716.65
+          ],
+          "testsMsMedian": 660,
+          "testsMsSamples": [
+            656,
+            660,
+            721
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.6,
+          "tests": 2.35
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.6,
+          "tests": 2.35
+        }
+      }
+    },
+    {
+      "repo": "workpool",
+      "github": "get-convex/workpool",
+      "packageName": "@convex-dev/workpool",
+      "sha": "e082377",
+      "fullSha": "e0823770a390ea74543ca310fa95eb64df591b17",
+      "pinnedConvexTestVersion": "0.0.75",
+      "convexVersion": "1.51.0",
+      "vitestVersion": "5.1.2",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 20,
+            "failed": 0,
+            "skipped": 0,
+            "total": 20
+          },
+          "tests": {
+            "passed": 311,
+            "failed": 0,
+            "skipped": 0,
+            "total": 311
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 20,
+            "failed": 0,
+            "skipped": 0,
+            "total": 20
+          },
+          "tests": {
+            "passed": 311,
+            "failed": 0,
+            "skipped": 0,
+            "total": 311
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 20,
+            "failed": 0,
+            "skipped": 0,
+            "total": 20
+          },
+          "tests": {
+            "passed": 311,
+            "failed": 0,
+            "skipped": 0,
+            "total": 311
+          },
+          "wallMsMedian": 2557.2,
+          "wallMsSamples": [
+            2623.49,
+            2557.2,
+            2506.34
+          ],
+          "testsMsMedian": 6110,
+          "testsMsSamples": [
+            6301,
+            6110,
+            5620
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 20,
+            "failed": 0,
+            "skipped": 0,
+            "total": 20
+          },
+          "tests": {
+            "passed": 311,
+            "failed": 0,
+            "skipped": 0,
+            "total": 311
+          },
+          "wallMsMedian": 2291.44,
+          "wallMsSamples": [
+            2513.76,
+            2291.44,
+            2036.3
+          ],
+          "testsMsMedian": 4961,
+          "testsMsSamples": [
+            5389,
+            4961,
+            4143
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.12,
+          "tests": 1.23
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.12,
+          "tests": 1.23
+        }
+      },
+      "hotspot": {
+        "file": "src/client/index.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 78,
+            "failed": 0,
+            "skipped": 0,
+            "total": 78
+          },
+          "wallMsMedian": 1852.41,
+          "wallMsSamples": [
+            2257.76,
+            1852.41,
+            1828.93
+          ],
+          "testsMsMedian": 1205,
+          "testsMsSamples": [
+            1253,
+            1205,
+            1195
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 78,
+            "failed": 0,
+            "skipped": 0,
+            "total": 78
+          },
+          "wallMsMedian": 1625.69,
+          "wallMsSamples": [
+            1626.23,
+            1625.69,
+            1558.78
+          ],
+          "testsMsMedian": 920,
+          "testsMsSamples": [
+            955,
+            920,
+            902
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.14,
+          "tests": 1.31
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.14,
+          "tests": 1.31
+        }
+      }
+    },
+    {
+      "repo": "workflow",
+      "github": "get-convex/workflow",
+      "packageName": "@convex-dev/workflow",
+      "sha": "c97c44b",
+      "fullSha": "c97c44b276c4c12b2033c5a8ef20fa6057282291",
+      "pinnedConvexTestVersion": "0.0.76",
+      "convexVersion": "1.52.0",
+      "vitestVersion": "5.1.2",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 17,
+            "failed": 0,
+            "skipped": 0,
+            "total": 17
+          },
+          "tests": {
+            "passed": 173,
+            "failed": 0,
+            "skipped": 0,
+            "total": 173
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 17,
+            "failed": 0,
+            "skipped": 0,
+            "total": 17
+          },
+          "tests": {
+            "passed": 173,
+            "failed": 0,
+            "skipped": 0,
+            "total": 173
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": true,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 17,
+            "failed": 0,
+            "skipped": 0,
+            "total": 17
+          },
+          "tests": {
+            "passed": 173,
+            "failed": 0,
+            "skipped": 0,
+            "total": 173
+          },
+          "wallMsMedian": 1776.48,
+          "wallMsSamples": [
+            1699.79,
+            1780.91,
+            1776.48
+          ],
+          "testsMsMedian": 4614,
+          "testsMsSamples": [
+            4550,
+            4987,
+            4614
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 17,
+            "failed": 0,
+            "skipped": 0,
+            "total": 17
+          },
+          "tests": {
+            "passed": 173,
+            "failed": 0,
+            "skipped": 0,
+            "total": 173
+          },
+          "wallMsMedian": 1451.15,
+          "wallMsSamples": [
+            1421.23,
+            1451.15,
+            1494.26
+          ],
+          "testsMsMedian": 3150,
+          "testsMsSamples": [
+            3080,
+            3150,
+            3559
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.22,
+          "tests": 1.46
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.22,
+          "tests": 1.46
+        }
+      },
+      "hotspot": {
+        "file": "src/component/workflow.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 30,
+            "failed": 0,
+            "skipped": 0,
+            "total": 30
+          },
+          "wallMsMedian": 1169.69,
+          "wallMsSamples": [
+            1183.78,
+            1169.69,
+            1160.09
+          ],
+          "testsMsMedian": 494,
+          "testsMsSamples": [
+            517,
+            491,
+            494
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 30,
+            "failed": 0,
+            "skipped": 0,
+            "total": 30
+          },
+          "wallMsMedian": 972.61,
+          "wallMsSamples": [
+            972.61,
+            962.64,
+            981.79
+          ],
+          "testsMsMedian": 293,
+          "testsMsSamples": [
+            293,
+            287,
+            296
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.2,
+          "tests": 1.69
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.2,
+          "tests": 1.69
+        }
+      }
+    },
+    {
+      "repo": "convex-helpers",
+      "github": "get-convex/convex-helpers",
+      "packageName": "convex-helpers",
+      "sha": "d7a2b73",
+      "fullSha": "d7a2b73d2c6c07eac7cbb0b101bc95a59917778b",
+      "pinnedConvexTestVersion": "0.0.54",
+      "convexVersion": "1.49.0",
+      "vitestVersion": "5.0.0",
+      "testScript": "vitest run",
+      "hasTypecheck": false,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 121,
+            "failed": 0,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4819,
+            "failed": 0,
+            "skipped": 1,
+            "total": 4820
+          },
+          "typeErrors": 0
+        },
+        "stock076": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 120,
+            "failed": 1,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4816,
+            "failed": 3,
+            "skipped": 1,
+            "total": 4820
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 120,
+            "failed": 1,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4816,
+            "failed": 3,
+            "skipped": 1,
+            "total": 4820
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": false,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 121,
+            "failed": 0,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4819,
+            "failed": 0,
+            "skipped": 1,
+            "total": 4820
+          },
+          "wallMsMedian": 61154.41,
+          "wallMsSamples": [
+            51585.71,
+            70801.72,
+            61154.41
+          ],
+          "testsMsMedian": 80130,
+          "testsMsSamples": [
+            67248,
+            82997,
+            80130
+          ]
+        },
+        "stock076": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 120,
+            "failed": 1,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4816,
+            "failed": 3,
+            "skipped": 1,
+            "total": 4820
+          },
+          "wallMsMedian": 53630.82,
+          "wallMsSamples": [
+            53419.46,
+            53630.82,
+            53790.72
+          ],
+          "testsMsMedian": 64286,
+          "testsMsSamples": [
+            64286,
+            64175,
+            65128
+          ]
+        },
+        "sim": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 120,
+            "failed": 1,
+            "skipped": 1,
+            "total": 122
+          },
+          "tests": {
+            "passed": 4816,
+            "failed": 3,
+            "skipped": 1,
+            "total": 4820
+          },
+          "wallMsMedian": 26597.09,
+          "wallMsSamples": [
+            25697.98,
+            26597.09,
+            26703.1
+          ],
+          "testsMsMedian": 36987,
+          "testsMsSamples": [
+            34866,
+            37696,
+            36987
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 2.3,
+          "tests": 2.17
+        },
+        "speedupVsBaseline076": {
+          "wall": 2.02,
+          "tests": 1.74
+        }
+      },
+      "hotspot": {
+        "file": "packages/convex-helpers/server/stream.property.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 47,
+            "failed": 0,
+            "skipped": 0,
+            "total": 47
+          },
+          "wallMsMedian": 44919.17,
+          "wallMsSamples": [
+            44919.17,
+            45268.34,
+            44373.68
+          ],
+          "testsMsMedian": 43974,
+          "testsMsSamples": [
+            43974,
+            44074,
+            43448
+          ]
+        },
+        "stock076": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 47,
+            "failed": 0,
+            "skipped": 0,
+            "total": 47
+          },
+          "wallMsMedian": 50059.35,
+          "wallMsSamples": [
+            49387.06,
+            50630.57,
+            50059.35
+          ],
+          "testsMsMedian": 48867,
+          "testsMsSamples": [
+            48365,
+            49551,
+            48867
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 47,
+            "failed": 0,
+            "skipped": 0,
+            "total": 47
+          },
+          "wallMsMedian": 22009.68,
+          "wallMsSamples": [
+            21892.55,
+            22009.68,
+            22838.95
+          ],
+          "testsMsMedian": 21069,
+          "testsMsSamples": [
+            20958,
+            21069,
+            21852
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 2.04,
+          "tests": 2.09
+        },
+        "speedupVsBaseline076": {
+          "wall": 2.27,
+          "tests": 2.32
+        }
+      }
+    },
+    {
+      "repo": "rate-limiter",
+      "github": "get-convex/rate-limiter",
+      "packageName": "@convex-dev/rate-limiter",
+      "sha": "6a70fc5",
+      "fullSha": "6a70fc514afd76087ea3ebcf760edf477ac2229f",
+      "pinnedConvexTestVersion": "0.0.62",
+      "convexVersion": "1.48.0",
+      "vitestVersion": "4.1.0",
+      "testScript": "vitest run --typecheck",
+      "hasTypecheck": true,
+      "compat": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 203,
+            "failed": 0,
+            "skipped": 0,
+            "total": 203
+          },
+          "typeErrors": 0
+        },
+        "stock076": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 7,
+            "failed": 2,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 198,
+            "failed": 5,
+            "skipped": 0,
+            "total": 203
+          },
+          "typeErrors": 0
+        },
+        "sim": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 7,
+            "failed": 2,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 198,
+            "failed": 5,
+            "skipped": 0,
+            "total": 203
+          },
+          "typeErrors": 0
+        },
+        "matchesPinnedExactly": false,
+        "matches076Exactly": true
+      },
+      "fullSuite": {
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 9,
+            "failed": 0,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 203,
+            "failed": 0,
+            "skipped": 0,
+            "total": 203
+          },
+          "wallMsMedian": 1231.38,
+          "wallMsSamples": [
+            1231.38,
+            1329.74,
+            1221.08
+          ],
+          "testsMsMedian": 676,
+          "testsMsSamples": [
+            670,
+            744,
+            676
+          ]
+        },
+        "stock076": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 7,
+            "failed": 2,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 198,
+            "failed": 5,
+            "skipped": 0,
+            "total": 203
+          },
+          "wallMsMedian": 1260.37,
+          "wallMsSamples": [
+            1260.37,
+            1245.59,
+            1264.6
+          ],
+          "testsMsMedian": 698,
+          "testsMsSamples": [
+            698,
+            697,
+            703
+          ]
+        },
+        "sim": {
+          "exitCode": 1,
+          "testFiles": {
+            "passed": 7,
+            "failed": 2,
+            "skipped": 0,
+            "total": 9
+          },
+          "tests": {
+            "passed": 198,
+            "failed": 5,
+            "skipped": 0,
+            "total": 203
+          },
+          "wallMsMedian": 1148.37,
+          "wallMsSamples": [
+            1135.59,
+            1243.07,
+            1148.37
+          ],
+          "testsMsMedian": 395,
+          "testsMsSamples": [
+            392,
+            411,
+            395
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.07,
+          "tests": 1.71
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.1,
+          "tests": 1.77
+        }
+      },
+      "hotspot": {
+        "file": "src/component/worker.test.ts",
+        "stockPinned": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 15,
+            "failed": 0,
+            "skipped": 0,
+            "total": 15
+          },
+          "wallMsMedian": 1050.34,
+          "wallMsSamples": [
+            1040.44,
+            1052.98,
+            1050.34
+          ],
+          "testsMsMedian": 318,
+          "testsMsSamples": [
+            313,
+            320,
+            318
+          ]
+        },
+        "stock076": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 15,
+            "failed": 0,
+            "skipped": 0,
+            "total": 15
+          },
+          "wallMsMedian": 1067.39,
+          "wallMsSamples": [
+            1067.39,
+            1074.26,
+            1051.28
+          ],
+          "testsMsMedian": 342,
+          "testsMsSamples": [
+            342,
+            347,
+            336
+          ]
+        },
+        "sim": {
+          "exitCode": 0,
+          "testFiles": {
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "total": 1
+          },
+          "tests": {
+            "passed": 15,
+            "failed": 0,
+            "skipped": 0,
+            "total": 15
+          },
+          "wallMsMedian": 875.17,
+          "wallMsSamples": [
+            887.91,
+            875.17,
+            867.53
+          ],
+          "testsMsMedian": 131,
+          "testsMsSamples": [
+            136,
+            131,
+            131
+          ]
+        },
+        "speedupVsPinned": {
+          "wall": 1.2,
+          "tests": 2.43
+        },
+        "speedupVsBaseline076": {
+          "wall": 1.22,
+          "tests": 2.61
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "name": "convex-sim",
+  "version": "1.52.0",
+  "description": "High-performance drop-in replacement for convex-test with persistent CoW B+Trees, row-count-independent snapshot()/fork(), deterministic OCC t.race(), and differential verification against convex-local-backend.",
+  "keywords": [
+    "convex",
+    "convex-test",
+    "testing",
+    "vitest",
+    "snapshot",
+    "occ",
+    "btree",
+    "simulation"
+  ],
+  "homepage": "https://github.com/filipemsilv4/convex-sim",
+  "bugs": "https://github.com/filipemsilv4/convex-sim/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/filipemsilv4/convex-sim.git"
+  },
+  "author": "Filipe Silva",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": [
+    "./dist/index.js"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dist/index": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dist/index.js": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dist/index.d.ts": "./dist/index.d.ts",
+    "./transactionMetrics": {
+      "types": "./dist/transactionMetrics.d.ts",
+      "default": "./dist/transactionMetrics.js"
+    },
+    "./dist/transactionMetrics": {
+      "types": "./dist/transactionMetrics.d.ts",
+      "default": "./dist/transactionMetrics.js"
+    },
+    "./dist/transactionMetrics.js": {
+      "types": "./dist/transactionMetrics.d.ts",
+      "default": "./dist/transactionMetrics.js"
+    },
+    "./dist/transactionMetrics.d.ts": "./dist/transactionMetrics.d.ts",
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "transactionMetrics": [
+        "./dist/transactionMetrics.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "UPSTREAM.json",
+    "LICENSE",
+    "NOTICE.txt",
+    "COMPATIBILITY.md",
+    "DEFAULTS.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.46.0"
+  },
+  "scripts": {
+    "build": "tsup src/index.ts src/transactionMetrics.ts --format esm --splitting --dts --sourcemap --clean && node scripts/rewrite-dist-glob.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p convex/tsconfig.json",
+    "check:slop": "node scripts/check-slop.mjs",
+    "test": "vitest run --project node --project edge",
+    "test:node": "vitest run --project node",
+    "test:edge": "vitest run --project edge",
+    "test:upstream": "vitest run --project node --project edge convex/",
+    "test:oracle": "CONVEX_ORACLE=1 vitest run --project oracle",
+    "bench": "node --expose-gc bench/run.mjs",
+    "bench:oss": "node bench/oss-bench.mjs",
+    "sync-upstream": "node scripts/sync-upstream.mjs",
+    "verify:upstream": "node scripts/sync-upstream.mjs --verify",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "@convex-dev/resend": "0.2.10",
+    "@convex-dev/workflow": "0.4.10",
+    "@convex-dev/workpool": "0.4.14",
+    "@edge-runtime/vm": "5.0.0",
+    "@types/node": "24.19.4",
+    "convex": "1.52.0",
+    "convex-helpers": "0.1.140",
+    "convex-test": "0.0.76",
+    "fast-check": "4.5.3",
+    "jose": "6.2.18",
+    "tsup": "8.5.0",
+    "typescript": "5.9.3",
+    "vite": "6.3.5",
+    "vitest": "3.2.4"
+  }
+}

@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/sync-upstream.mjs --verify
+      - run: pnpm run check:slop
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Check built declarations under strict es2022/dom lib
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .tmp-dts-check' EXIT
+          mkdir -p .tmp-dts-check
+          cat <<'EOF' > .tmp-dts-check/check.ts
+          import { convexTest, defineTestApp, OccConflictError } from "convex-sim";
+          import type {
+            ProfileReport,
+            RaceResult,
+            TestConvex,
+            WorldSnapshot,
+          } from "convex-sim";
+          import type { TestConvex as DistTestConvex } from "../dist/index.js";
+          import { TransactionMetricsTracker } from "convex-sim/transactionMetrics";
+
+          export type _BuiltDeclarationCheck = [
+            typeof convexTest,
+            typeof defineTestApp,
+            typeof OccConflictError,
+            typeof TransactionMetricsTracker,
+            TestConvex<any>,
+            DistTestConvex<any>,
+            WorldSnapshot,
+            RaceResult,
+            ProfileReport,
+          ];
+          EOF
+          cat <<'EOF' > .tmp-dts-check/tsconfig.json
+          {
+            "compilerOptions": {
+              "noEmit": true,
+              "strict": true,
+              "skipLibCheck": false,
+              "module": "esnext",
+              "moduleResolution": "bundler",
+              "target": "es2022",
+              "lib": ["es2022", "dom"],
+              "types": []
+            },
+            "files": ["check.ts"]
+          }
+          EOF
+          pnpm exec tsc -p .tmp-dts-check/tsconfig.json
+      - run: pnpm test:node
+      - run: pnpm test:edge
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p 'require("./package.json").version')"
+          test "$TAG_VERSION" = "$PKG_VERSION"
+
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Download convex-local-backend oracle binary
+        run: |
+          TAG=$(node -p 'require("./UPSTREAM.json").upstream.oracle.release')
+          URL="https://github.com/get-convex/convex-backend/releases/download/${TAG}/convex-local-backend-x86_64-unknown-linux-gnu.zip"
+          mkdir -p .tmp/oracle
+          curl -fsSL "$URL" -o .tmp/oracle/backend.zip
+          unzip -o .tmp/oracle/backend.zip -d .tmp/oracle
+          chmod +x .tmp/oracle/convex-local-backend
+          echo "CONVEX_ORACLE_BIN=$PWD/.tmp/oracle/convex-local-backend" >> "$GITHUB_ENV"
+      - run: pnpm test:oracle
+
+  publish:
+    needs: [verify, oracle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p 'require("./package.json").version')"
+          test "$TAG_VERSION" = "$PKG_VERSION"
+      - name: Upgrade npm for OIDC trusted publishing
+        run: npm install -g npm@11.21.3
+      - name: Publish to npm with compatibility dist-tags
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./package.json").version')"
+          CONVEX_MINOR="$(echo "$VERSION" | cut -d. -f1-2)"
+          UPSTREAM_CT="$(node -p 'require("./UPSTREAM.json").upstream.convexTest.version')"
+
+          add_dist_tag() {
+            local pkg="$1"
+            local tag="$2"
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if npm dist-tag add "$pkg" "$tag"; then
+                return 0
+              fi
+              echo "npm dist-tag add $pkg $tag failed (attempt $attempt/5); retrying in 5s..."
+              sleep 5
+            done
+            echo "Failed to apply dist-tag $tag to $pkg after 5 attempts" >&2
+            return 1
+          }
+
+          if [[ "$VERSION" == *-* ]]; then
+            npm publish --provenance --access public --tag next
+          else
+            npm publish --provenance --access public --tag latest
+            add_dist_tag "convex-sim@${VERSION}" "convex-${CONVEX_MINOR}"
+            add_dist_tag "convex-sim@${VERSION}" "compat-convex-test-${UPSTREAM_CT}"
+          fi
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CONVEX_VER="$(node -p 'require("./UPSTREAM.json").upstream.convex.version')"
+          CT_VER="$(node -p 'require("./UPSTREAM.json").upstream.convexTest.version')"
+          ORACLE_VER="$(node -p 'require("./UPSTREAM.json").upstream.oracle.release')"
+          PRERELEASE_FLAG=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "${PRERELEASE_FLAG[@]}" \
+            --title "convex-sim ${GITHUB_REF_NAME}" \
+            --notes "Drop-in replacement for \`convex-test\` targeting \`convex@${CONVEX_VER}\` (upstream \`convex-test@${CT_VER}\` conformance, verified against \`convex-local-backend\` \`${ORACLE_VER}\`)."

@@ -19,16 +19,20 @@
  */
 
 import type { GenericSchema, SchemaDefinition } from "convex/server";
-import { jsonToConvex, type JSONValue } from "convex/values";
+import { convexToJson, jsonToConvex, type JSONValue, type Value } from "convex/values";
 import {
+  RawMap,
+  RawSet,
   hasEnumerableObjectProtoKeys,
+  isArrayBuffer,
   rawEntries,
   rawGetPrototypeOf,
   rawHasOwn,
   rawIsArray,
   rawKeys,
-  rawObjectProto,
   rawObjToString,
+  rawObjectIs,
+  rawObjectProto,
   rawPropertyIsEnumerable,
   rawValues,
 } from "./intrinsics.js";
@@ -38,14 +42,15 @@ import {
   compareStrings,
   compareValues,
   evaluateFieldPath,
+  getDocTemplate,
   hasPendingValues,
-  isArrayBuffer,
   isCommitTsPlaceholder,
   isIdForTable,
   isSimpleObject,
   resolvePendingValues,
   safeStringifyConvexValue,
   type IndexKeyElement,
+  type KeyShape,
 } from "./values.js";
 
 type ObjectFieldType = {
@@ -95,6 +100,31 @@ export type SchemaTableExport = {
   documentType: ValidatorJSON;
 };
 
+type LiveValidatorAST = {
+  readonly isConvexValidator?: boolean;
+  readonly kind?: string;
+  readonly isOptional?: "optional" | "required";
+  readonly fields?: Record<string, LiveValidatorAST>;
+  readonly members?: readonly LiveValidatorAST[];
+  readonly element?: LiveValidatorAST;
+  readonly key?: LiveValidatorAST;
+  readonly value?: unknown;
+  readonly tableName?: string;
+};
+
+type RawTableSchema = {
+  readonly validator?: LiveValidatorAST;
+  readonly indexes?: readonly IndexDescriptor[];
+  readonly searchIndexes?: readonly SearchIndexDescriptor[];
+  readonly vectorIndexes?: readonly VectorIndexDescriptor[];
+  export: () => SchemaTableExport;
+};
+
+type RawSchemaDefinition = {
+  readonly schemaValidation?: boolean;
+  readonly tables: Record<string, RawTableSchema>;
+};
+
 export type IndexKeyComparator = (
   a: readonly IndexKeyElement[],
   b: readonly IndexKeyElement[],
@@ -102,14 +132,50 @@ export type IndexKeyComparator = (
 
 export type IndexKeyExtractor = (doc: StoredDocument) => IndexKeyElement[];
 
+export interface CompiledIndexMeta {
+  readonly name: string;
+  readonly fields: string[];
+  readonly comparator: IndexKeyComparator;
+  readonly extractor: IndexKeyExtractor;
+}
+
+export type FieldCheck = "string" | "number" | "boolean" | CompiledValidator;
+
+export interface WritePlan {
+  readonly mode: "none" | "fields" | "full";
+  readonly docType: ValidatorJSON | null;
+  readonly checksByShape: Map<KeyShape, readonly FieldCheck[] | null> | null;
+  readonly fullCheck: CompiledValidator | null;
+  lastShape: KeyShape | null;
+  lastChecks: readonly FieldCheck[] | null;
+}
+
+export interface CompiledTableMeta {
+  readonly tableName: string;
+  readonly rawTable: RawTableSchema;
+  readonly schemaValidation: boolean;
+  readonly hasLiveAst: boolean;
+  tableExport: SchemaTableExport | null;
+  docValidator: CompiledValidator | null;
+  storedDocValidator: CompiledValidator | null;
+  writePlan: WritePlan | null;
+  indexes: Map<string, CompiledIndexMeta> | null;
+  invalidIndexNames: Set<string> | null;
+  knownIndexCount: number;
+  knownSearchIndexCount: number;
+  knownVectorIndexCount: number;
+}
+
 export type ParsedSchema = {
-  schemaValidation: boolean;
-  tables: Map<string, SchemaTableExport>;
-  indexFieldsByTable: Map<string, Map<string, string[]>>;
-  indexComparatorsByTable: Map<string, Map<string, IndexKeyComparator>>;
-  indexExtractorsByTable: Map<string, Map<string, IndexKeyExtractor>>;
-  docValidators: Map<string, CompiledValidator>;
-  storedDocValidators: Map<string, CompiledValidator>;
+  readonly schemaValidation: boolean;
+  readonly capturedTables: ReadonlyMap<string, RawTableSchema>;
+  readonly tableNames: readonly string[];
+  readonly rawTableRefs: readonly RawTableSchema[];
+  readonly indexCounts: readonly number[];
+  readonly searchIndexCounts: readonly number[];
+  readonly vectorIndexCounts: readonly number[];
+  readonly compiledTables: Map<string, CompiledTableMeta>;
+  readonly tables: ReadonlyMap<string, SchemaTableExport>;
 };
 
 export const BY_ID_INDEX_FIELDS: string[] = ["_id"];
@@ -130,11 +196,14 @@ export const BY_CREATION_TIME_COMPARATOR: IndexKeyComparator = (a, b) => {
     ) {
       return a0 < b0 ? -1 : 1;
     }
-    return compareValues(a0, b0);
+    const c = compareValues(a0, b0);
+    if (c !== 0) {
+      return c;
+    }
   }
   if (typeof a0 === "number" && a0 === 0) {
-    const aNeg = Object.is(a0, -0);
-    const bNeg = Object.is(b0, -0);
+    const aNeg = rawObjectIs(a0, -0);
+    const bNeg = rawObjectIs(b0, -0);
     if (aNeg !== bNeg) return aNeg ? -1 : 1;
   }
   if (a.length < 2 || b.length < 2) {
@@ -221,11 +290,77 @@ function isFieldAsciiGuaranteed(
   return false;
 }
 
+function isLiveAsciiStringColumnValidator(validator: LiveValidatorAST): boolean {
+  switch (validator.kind) {
+    case "id":
+      return (
+        typeof validator.tableName === "string" &&
+        isPureAsciiString(validator.tableName)
+      );
+    case "null":
+    case "float64":
+    case "int64":
+    case "commitTs":
+    case "boolean":
+    case "bytes":
+      return true;
+    case "literal":
+      return (
+        typeof validator.value !== "string" ||
+        isPureAsciiString(validator.value)
+      );
+    case "union": {
+      const members = validator.members;
+      if (members === undefined) return false;
+      for (let i = 0; i < members.length; i++) {
+        if (!isLiveAsciiStringColumnValidator(members[i]!)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+function isLiveFieldAsciiGuaranteed(
+  validator: LiveValidatorAST,
+  fieldPath: string,
+  schemaValidation: boolean,
+): boolean {
+  if (fieldPath === "_id") {
+    return true;
+  }
+  if (!schemaValidation || fieldPath.includes(".")) {
+    return false;
+  }
+  if (validator.kind === "object" && validator.fields !== undefined) {
+    const fieldSpec = rawHasOwn.call(validator.fields, fieldPath)
+      ? validator.fields[fieldPath]
+      : undefined;
+    if (fieldSpec === undefined) {
+      return true;
+    }
+    return isLiveAsciiStringColumnValidator(fieldSpec);
+  }
+  if (validator.kind === "union" && validator.members !== undefined) {
+    const members = validator.members;
+    for (let i = 0; i < members.length; i++) {
+      if (!isLiveFieldAsciiGuaranteed(members[i]!, fieldPath, true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function compareElemAscii(a: IndexKeyElement, b: IndexKeyElement): number {
   if (a === b) {
     if (typeof a === "number" && a === 0) {
-      const aNeg = Object.is(a, -0);
-      const bNeg = Object.is(b, -0);
+      const aNeg = rawObjectIs(a, -0);
+      const bNeg = rawObjectIs(b, -0);
       return aNeg === bNeg ? 0 : aNeg ? -1 : 1;
     }
     return 0;
@@ -242,8 +377,8 @@ function compareElemAscii(a: IndexKeyElement, b: IndexKeyElement): number {
 function compareElemGeneral(a: IndexKeyElement, b: IndexKeyElement): number {
   if (a === b) {
     if (typeof a === "number" && a === 0) {
-      const aNeg = Object.is(a, -0);
-      const bNeg = Object.is(b, -0);
+      const aNeg = rawObjectIs(a, -0);
+      const bNeg = rawObjectIs(b, -0);
       return aNeg === bNeg ? 0 : aNeg ? -1 : 1;
     }
     return 0;
@@ -274,11 +409,14 @@ function compareCreationTimeAndIdTail(
     ) {
       return aCt < bCt ? -1 : 1;
     }
-    return compareValues(aCt, bCt);
+    const c = compareValues(aCt, bCt);
+    if (c !== 0) {
+      return c;
+    }
   }
   if (aCt === 0 && typeof aCt === "number") {
-    const aNeg = Object.is(aCt, -0);
-    const bNeg = Object.is(bCt, -0);
+    const aNeg = rawObjectIs(aCt, -0);
+    const bNeg = rawObjectIs(bCt, -0);
     if (aNeg !== bNeg) return aNeg ? -1 : 1;
   }
   if (a.length <= idIdx || b.length <= idIdx) {
@@ -421,7 +559,24 @@ export function compileIndexExtractor(
   };
 }
 
-export type CompiledValidator = (value: unknown) => string | null;
+export const BY_ID_INDEX_META: CompiledIndexMeta = {
+  name: "by_id",
+  fields: BY_ID_INDEX_FIELDS,
+  comparator: compileIndexComparator(BY_ID_INDEX_FIELDS, [true]),
+  extractor: compileIndexExtractor(BY_ID_INDEX_FIELDS),
+};
+
+export const BY_CREATION_TIME_INDEX_META: CompiledIndexMeta = {
+  name: "by_creation_time",
+  fields: BY_CREATION_TIME_INDEX_FIELDS,
+  comparator: BY_CREATION_TIME_COMPARATOR,
+  extractor: BY_CREATION_TIME_EXTRACTOR,
+};
+
+export type CompiledValidator = (
+  value: unknown,
+  isNormalized?: boolean,
+) => string | null;
 
 export const MAX_DOCUMENT_SIZE = 1 << 20;
 
@@ -513,32 +668,191 @@ export function validateValidatorDefinition(validator: ValidatorJSON): void {
   }
 }
 
-function validateSchemaTables(
-  tablesMap: ReadonlyMap<string, SchemaTableExport>,
-): void {
-  tablesMap.forEach((table, tableName) => {
-    if (!isValidIdentifier(tableName)) {
-      throw new Error(
-        `Table names must be valid identifiers, got "${tableName}"`,
-      );
-    }
+function liveValidatorTypeName(validator: LiveValidatorAST): string {
+  switch (validator.kind) {
+    case "float64":
+      return "number";
+    case "int64":
+      return "bigint";
+    default:
+      return validator.kind ?? "unknown";
+  }
+}
 
-    validateFieldNames(table.documentType);
-    validateValidatorDefinition(table.documentType);
-
-    for (let i = 0; i < table.indexes.length; i++) {
-      const indexDescriptor = table.indexes[i]!.indexDescriptor;
-      if (!isValidIdentifier(indexDescriptor)) {
+function validateLiveFieldNames(validator: LiveValidatorAST): void {
+  if (validator.kind === "object" && validator.fields !== undefined) {
+    const keys = rawKeys(validator.fields);
+    for (let i = 0; i < keys.length; i++) {
+      const fieldName = keys[i]!;
+      if (!isValidIdentifier(fieldName)) {
         throw new Error(
-          `Index names must be valid identifiers, got "${indexDescriptor}"`,
+          `Field names must be valid identifiers, got "${fieldName}"`,
         );
       }
     }
-  });
+  } else if (validator.kind === "union" && validator.members !== undefined) {
+    const members = validator.members;
+    for (let i = 0; i < members.length; i++) {
+      validateLiveFieldNames(members[i]!);
+    }
+  }
+}
+
+function isLiveStringSubtype(validator: LiveValidatorAST): boolean {
+  switch (validator.kind) {
+    case "string":
+    case "id":
+      return true;
+    case "literal":
+      return typeof validator.value === "string";
+    case "union":
+      return (
+        validator.members !== undefined &&
+        validator.members.every(isLiveStringSubtype)
+      );
+    default:
+      return false;
+  }
+}
+
+function hasLiveStringLiteral(validator: LiveValidatorAST): boolean {
+  if (validator.kind === "literal") {
+    return typeof validator.value === "string";
+  }
+  if (validator.kind === "union" && validator.members !== undefined) {
+    return validator.members.some(hasLiveStringLiteral);
+  }
+  return false;
+}
+
+function validateLiveRecordDefinition(validator: LiveValidatorAST): void {
+  const keyValidator = validator.key!;
+  if (!isLiveStringSubtype(keyValidator)) {
+    throw new Error(
+      `Records can only have string keys. Your validator contains a record with key typed as \`${liveValidatorTypeName(keyValidator)}\`, which is not a subtype of \`v.string()\``,
+    );
+  }
+  if (hasLiveStringLiteral(keyValidator)) {
+    throw new Error("Records cannot have string literal keys");
+  }
+}
+
+const KNOWN_LIVE_VALIDATOR_KINDS = new RawSet<string>([
+  "null",
+  "float64",
+  "int64",
+  "commitTs",
+  "boolean",
+  "string",
+  "bytes",
+  "function",
+  "any",
+  "literal",
+  "id",
+  "array",
+  "record",
+  "object",
+  "union",
+]);
+
+function validateLiveValidatorTree(validator: unknown): validator is LiveValidatorAST {
+  if (
+    validator === null ||
+    typeof validator !== "object" ||
+    !(validator as LiveValidatorAST).isConvexValidator
+  ) {
+    return false;
+  }
+  const v = validator as LiveValidatorAST;
+  if (v.kind === undefined || !KNOWN_LIVE_VALIDATOR_KINDS.has(v.kind)) {
+    return false;
+  }
+  switch (v.kind) {
+    case "literal": {
+      const lit = v.value;
+      if (typeof lit === "bigint") {
+        convexToJson(lit as Value);
+        return true;
+      }
+      return (
+        typeof lit === "string" ||
+        typeof lit === "number" ||
+        typeof lit === "boolean"
+      );
+    }
+    case "array":
+      return validateLiveValidatorTree(v.element);
+    case "union": {
+      if (!rawIsArray(v.members)) {
+        return false;
+      }
+      for (let i = 0; i < v.members.length; i++) {
+        if (!validateLiveValidatorTree(v.members[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case "object": {
+      if (v.fields === undefined || v.fields === null || typeof v.fields !== "object") {
+        return false;
+      }
+      const fields = rawValues(v.fields);
+      for (let i = 0; i < fields.length; i++) {
+        if (!validateLiveValidatorTree(fields[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case "record":
+      return (
+        validateLiveValidatorTree(v.key) &&
+        validateLiveValidatorTree(v.value)
+      );
+    default:
+      return true;
+  }
+}
+
+function validateLiveValidatorDefinition(validator: LiveValidatorAST): void {
+  switch (validator.kind) {
+    case "array":
+      if (validator.element !== undefined) {
+        validateLiveValidatorDefinition(validator.element);
+      }
+      return;
+    case "union":
+      if (validator.members !== undefined) {
+        for (let i = 0; i < validator.members.length; i++) {
+          validateLiveValidatorDefinition(validator.members[i]!);
+        }
+      }
+      return;
+    case "object":
+      if (validator.fields !== undefined) {
+        const fields = rawValues(validator.fields);
+        for (let i = 0; i < fields.length; i++) {
+          validateLiveValidatorDefinition(fields[i]!);
+        }
+      }
+      return;
+    case "record":
+      validateLiveRecordDefinition(validator);
+      if (validator.key !== undefined) {
+        validateLiveValidatorDefinition(validator.key);
+      }
+      if (validator.value !== undefined) {
+        validateLiveValidatorDefinition(validator.value as LiveValidatorAST);
+      }
+      return;
+    default:
+      return;
+  }
 }
 
 function formatLiteral(value: unknown): string {
-  if (Object.is(value, -0)) {
+  if (rawObjectIs(value, -0)) {
     return "-0";
   }
   if (typeof value === "symbol") {
@@ -598,17 +912,25 @@ const validateAny: CompiledValidator = () => null;
 function compileObjectValidator(
   validatorJson: Extract<ValidatorJSON, { type: "object" }>,
   allowSystemFields: boolean,
+  skipKey: string | null = null,
 ): CompiledValidator {
   const fieldSpecs: Array<{
     key: string;
     optional: boolean;
     validate: CompiledValidator;
   }> = [];
-  const allowedKeys = new Set<string>();
+  const allowedKeys = new RawSet<string>();
   const entries = rawEntries(validatorJson.value);
+  let allSafeKeys = true;
   for (let i = 0; i < entries.length; i++) {
     const [k, spec] = entries[i]!;
     allowedKeys.add(k);
+    if (k in (rawObjectProto as object)) {
+      allSafeKeys = false;
+    }
+    if (k === skipKey) {
+      continue;
+    }
     fieldSpecs.push({
       key: k,
       optional: spec.optional,
@@ -623,14 +945,63 @@ function compileObjectValidator(
     allowedKeys.add("_creationTime");
   }
   const specLen = fieldSpecs.length;
-  return (value) => {
+  return (value, isNormalized) => {
     if (typeof value !== "object") {
       return `Validator error: Expected \`object\`, got \`${String(value)}\``;
+    }
+    if (
+      isNormalized === true &&
+      allSafeKeys &&
+      value !== null &&
+      !hasEnumerableObjectProtoKeys()
+    ) {
+      const proto = rawGetPrototypeOf(value);
+      if (proto === rawObjectProto || proto === null) {
+        const obj = value as Record<string, unknown>;
+        let matchedOwnKeys = skipKey !== null ? 1 : 0;
+        for (let i = 0; i < specLen; i++) {
+          const spec = fieldSpecs[i]!;
+          const fieldVal = obj[spec.key];
+          if (fieldVal === undefined) {
+            if (!spec.optional) {
+              return `Validator error: Missing required field \`${spec.key}\` in object`;
+            }
+          } else {
+            matchedOwnKeys += 1;
+            const err = spec.validate(fieldVal, true);
+            if (err !== null) {
+              return err;
+            }
+          }
+        }
+        if (checkSystemId && obj._id !== undefined) {
+          matchedOwnKeys += 1;
+        }
+        if (checkSystemCreationTime && obj._creationTime !== undefined) {
+          matchedOwnKeys += 1;
+        }
+        let totalKeys = 0;
+        for (const _k in obj) {
+          totalKeys += 1;
+        }
+        if (totalKeys === matchedOwnKeys) {
+          return null;
+        }
+        const keys = rawKeys(obj);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          if (!allowedKeys.has(k)) {
+            return `Validator error: Unexpected field \`${k}\` in object`;
+          }
+        }
+        return null;
+      }
     }
     if (!isSimpleObject(value)) {
       return `Validator error: Expected a plain old JavaScript \`object\`, got \`${String(value)}\``;
     }
-    let matchedOwnKeys = 0;
+    let matchedOwnKeys =
+      skipKey !== null && rawPropertyIsEnumerable.call(value, skipKey) ? 1 : 0;
     for (let i = 0; i < specLen; i++) {
       const spec = fieldSpecs[i]!;
       const k = spec.key;
@@ -646,7 +1017,7 @@ function compileObjectValidator(
         if (rawPropertyIsEnumerable.call(value, k)) {
           matchedOwnKeys += 1;
         }
-        const err = spec.validate(fieldVal);
+        const err = spec.validate(fieldVal, false);
         if (err !== null) {
           return err;
         }
@@ -701,7 +1072,7 @@ function compileUnionValidator(
       }
     }
     if (allLiterals) {
-      const literalSet = new Set<unknown>();
+      const literalSet = new RawSet<unknown>();
       let hasPosZero = false;
       let hasNegZero = false;
       for (let i = 0; i < rawBranches.length; i++) {
@@ -710,7 +1081,7 @@ function compileUnionValidator(
             .value,
         );
         if (typeof lit === "number" && lit === 0) {
-          if (Object.is(lit, -0)) {
+          if (rawObjectIs(lit, -0)) {
             hasNegZero = true;
           } else {
             hasPosZero = true;
@@ -727,7 +1098,7 @@ function compileUnionValidator(
       }
       return (value) => {
         if (typeof value === "number" && value === 0) {
-          if (Object.is(value, -0) ? hasNegZero : hasPosZero) {
+          if (rawObjectIs(value, -0) ? hasNegZero : hasPosZero) {
             return null;
           }
         } else if (literalSet.has(value)) {
@@ -763,22 +1134,23 @@ function compileUnionValidator(
           continue;
         }
         let validDisc = true;
-        const seen = new Set<unknown>();
+        const seen = new RawSet<unknown>();
         let seenPosZero = false;
         let seenNegZero = false;
         for (let bi = 0; bi < objectBranches.length; bi++) {
-          const field = objectBranches[bi]!.value[key];
-          if (
-            field === undefined ||
-            field.optional ||
-            field.fieldType.type !== "literal"
-          ) {
+          const branchFields = objectBranches[bi]!.value;
+          if (!rawHasOwn.call(branchFields, key)) {
+            validDisc = false;
+            break;
+          }
+          const field = branchFields[key]!;
+          if (field.optional || field.fieldType.type !== "literal") {
             validDisc = false;
             break;
           }
           const lit = jsonToConvex(field.fieldType.value);
           if (typeof lit === "number" && lit === 0) {
-            if (Object.is(lit, -0)) {
+            if (rawObjectIs(lit, -0)) {
               if (seenNegZero) {
                 validDisc = false;
                 break;
@@ -807,7 +1179,8 @@ function compileUnionValidator(
 
       if (discKey !== null) {
         const key = discKey;
-        const branchMap = new Map<unknown, CompiledValidator>();
+        const safeDiscKey = !(key in (rawObjectProto as object));
+        const branchMap = new RawMap<unknown, CompiledValidator>();
         let posZeroBranch: CompiledValidator | undefined;
         let negZeroBranch: CompiledValidator | undefined;
         let hasZeroDisc = false;
@@ -822,10 +1195,14 @@ function compileUnionValidator(
               >
             ).value,
           );
-          const compiledObj = compileValidator(objBranch, allowSystemFields);
+          const compiledObj = compileObjectValidator(
+            objBranch,
+            allowSystemFields,
+            key,
+          );
           if (typeof lit === "number" && lit === 0) {
             hasZeroDisc = true;
-            if (Object.is(lit, -0)) {
+            if (rawObjectIs(lit, -0)) {
               negZeroBranch = compiledObj;
             } else {
               posZeroBranch = compiledObj;
@@ -839,27 +1216,37 @@ function compileUnionValidator(
           compileValidator(b, allowSystemFields),
         );
 
-        return (value) => {
+        return (value, isNormalized) => {
           if (value === null) {
             if (hasNullBranch) return null;
-          } else if (typeof value === "object" && isSimpleObject(value)) {
-            const discVal = rawHasOwn.call(value, key) ? value[key] : undefined;
+          } else if (
+            typeof value === "object" &&
+            (isNormalized === true || isSimpleObject(value))
+          ) {
+            const discVal =
+              isNormalized === true &&
+              safeDiscKey &&
+              !hasEnumerableObjectProtoKeys()
+                ? (value as Record<string, unknown>)[key]
+                : rawHasOwn.call(value, key)
+                  ? (value as Record<string, unknown>)[key]
+                  : undefined;
             if (discVal !== undefined) {
               let branch: CompiledValidator | undefined;
               if (hasZeroDisc && typeof discVal === "number" && discVal === 0) {
-                branch = Object.is(discVal, -0)
+                branch = rawObjectIs(discVal, -0)
                   ? negZeroBranch
                   : posZeroBranch;
               } else {
                 branch = branchMap.get(discVal);
               }
-              if (branch !== undefined && branch(value) === null) {
+              if (branch !== undefined && branch(value, isNormalized) === null) {
                 return null;
               }
             }
           }
           for (let i = 0; i < compiledOther.length; i++) {
-            if (compiledOther[i]!(value) === null) {
+            if (compiledOther[i]!(value, isNormalized) === null) {
               return null;
             }
           }
@@ -872,9 +1259,9 @@ function compileUnionValidator(
   const branches = rawBranches.map((branch) =>
     compileValidator(branch, allowSystemFields),
   );
-  return (value) => {
+  return (value, isNormalized) => {
     for (let i = 0; i < branches.length; i++) {
-      if (branches[i]!(value) === null) {
+      if (branches[i]!(value, isNormalized) === null) {
         return null;
       }
     }
@@ -927,7 +1314,7 @@ export function compileValidator(
       const expected = jsonToConvex(validatorJson.value);
       const expectedFormatted = formatLiteral(expected);
       compiled = (value) => {
-        if (!Object.is(value, expected)) {
+        if (!rawObjectIs(value, expected)) {
           return `Validator error: Expected \`${expectedFormatted}\`, got \`${formatLiteral(value)}\``;
         }
         return null;
@@ -936,25 +1323,32 @@ export function compileValidator(
     }
     case "id": {
       const expectedTable = validatorJson.tableName;
+      let lastId0: string | null = null;
+      let lastId1: string | null = null;
       compiled = (value) => {
         if (typeof value !== "string") {
           return `Validator error: Expected \`string\`, got \`${String(value)}\``;
         }
+        if (value === lastId0 || value === lastId1) {
+          return null;
+        }
         if (!isIdForTable(value, expectedTable)) {
           return `Validator error: Expected ID for table "${expectedTable}", got \`${value}\``;
         }
+        lastId1 = lastId0;
+        lastId0 = value;
         return null;
       };
       break;
     }
     case "array": {
       const itemValidator = compileValidator(validatorJson.value, false);
-      compiled = (value) => {
+      compiled = (value, isNormalized) => {
         if (!rawIsArray(value)) {
           return `Validator error: Expected \`Array\`, got \`${String(value)}\``;
         }
         for (let i = 0; i < value.length; i++) {
-          const err = itemValidator(value[i]);
+          const err = itemValidator(value[i], isNormalized);
           if (err !== null) {
             return err;
           }
@@ -969,7 +1363,7 @@ export function compileValidator(
         validatorJson.values.fieldType,
         false,
       );
-      compiled = (value) => {
+      compiled = (value, isNormalized) => {
         if (!isSimpleObject(value)) {
           return `Validator error: Expected a plain old JavaScript \`object\`, got \`${String(value)}\``;
         }
@@ -980,11 +1374,11 @@ export function compileValidator(
           if (entry === undefined) {
             continue;
           }
-          const keyErr = keyValidator(key);
+          const keyErr = keyValidator(key, isNormalized);
           if (keyErr !== null) {
             return keyErr;
           }
-          const valErr = valueValidator(entry);
+          const valErr = valueValidator(entry, isNormalized);
           if (valErr !== null) {
             return valErr;
           }
@@ -1012,6 +1406,461 @@ export function compileValidator(
   return compiled;
 }
 
+const MAX_CHECKS_PER_TABLE = 64;
+
+export const UNVALIDATED_WRITE_PLAN: WritePlan = {
+  mode: "none",
+  docType: null,
+  checksByShape: null,
+  fullCheck: null,
+  lastShape: null,
+  lastChecks: null,
+};
+
+function createWritePlan(docType: ValidatorJSON | null): WritePlan {
+  if (docType === null || docType.type === "any") {
+    return {
+      mode: "none",
+      docType: null,
+      checksByShape: null,
+      fullCheck: null,
+      lastShape: null,
+      lastChecks: null,
+    };
+  }
+  if (docType.type === "object") {
+    return {
+      mode: "fields",
+      docType,
+      checksByShape: new RawMap(),
+      fullCheck: null,
+      lastShape: null,
+      lastChecks: null,
+    };
+  }
+  return {
+    mode: "full",
+    docType,
+    checksByShape: null,
+    fullCheck: compileValidator(docType, true),
+    lastShape: null,
+    lastChecks: null,
+  };
+}
+
+function compileFieldCheck(t: ValidatorJSON): FieldCheck {
+  return t.type === "string" || t.type === "number" || t.type === "boolean"
+    ? t.type
+    : compileValidator(t, false);
+}
+
+export function checksForShape(
+  plan: WritePlan,
+  shape: KeyShape,
+): readonly FieldCheck[] | null {
+  if (plan.mode !== "fields" || plan.checksByShape === null) {
+    return null;
+  }
+  const cached = plan.checksByShape.get(shape);
+  if (cached !== undefined) {
+    return cached;
+  }
+  getDocTemplate(shape);
+  const userKeys = shape.userKeys!;
+  const fields = (
+    plan.docType as Extract<ValidatorJSON, { type: "object" }>
+  ).value;
+  let checks: FieldCheck[] | null = null;
+  if (!rawHasOwn.call(fields, "_id") && !rawHasOwn.call(fields, "_creationTime")) {
+    checks = new Array<FieldCheck>(userKeys.length);
+    for (let i = 0; i < userKeys.length; i++) {
+      const k = userKeys[i]!;
+      if (!rawHasOwn.call(fields, k)) {
+        checks = null;
+        break;
+      }
+      checks[i] = compileFieldCheck(fields[k]!.fieldType);
+    }
+    if (checks !== null) {
+      const schemaFieldKeys = rawKeys(fields);
+      for (let i = 0; i < schemaFieldKeys.length; i++) {
+        const k = schemaFieldKeys[i]!;
+        if (!fields[k]!.optional && !userKeys.includes(k)) {
+          checks = null;
+          break;
+        }
+      }
+    }
+  }
+  if (plan.checksByShape.size < MAX_CHECKS_PER_TABLE) {
+    plan.checksByShape.set(shape, checks);
+  }
+  return checks;
+}
+
+function getTableExport(meta: CompiledTableMeta): SchemaTableExport {
+  const rawTable = meta.rawTable;
+  if (meta.hasLiveAst) {
+    const idxLen = rawTable.indexes?.length ?? -1;
+    const searchLen = rawTable.searchIndexes?.length ?? -1;
+    const vecLen = rawTable.vectorIndexes?.length ?? -1;
+    if (
+      idxLen !== meta.knownIndexCount ||
+      searchLen !== meta.knownSearchIndexCount ||
+      vecLen !== meta.knownVectorIndexCount
+    ) {
+      meta.tableExport = null;
+      meta.knownSearchIndexCount = searchLen;
+      meta.knownVectorIndexCount = vecLen;
+    }
+  }
+  if (meta.tableExport === null) {
+    meta.tableExport = rawTable.export();
+  }
+  return meta.tableExport;
+}
+
+function buildCompiledIndex(
+  meta: CompiledTableMeta,
+  idx: IndexDescriptor,
+): CompiledIndexMeta {
+  const fullFields = idx.fields.concat(["_creationTime", "_id"]);
+  let asciiFlags: boolean[];
+  if (meta.hasLiveAst && meta.rawTable.validator !== undefined) {
+    const liveVal = meta.rawTable.validator;
+    asciiFlags = fullFields.map((f) =>
+      isLiveFieldAsciiGuaranteed(liveVal, f, meta.schemaValidation),
+    );
+  } else {
+    const docType = getTableExport(meta).documentType;
+    asciiFlags = fullFields.map((f) =>
+      isFieldAsciiGuaranteed(docType, f, meta.schemaValidation),
+    );
+  }
+  return {
+    name: idx.indexDescriptor,
+    fields: fullFields,
+    comparator: compileIndexComparator(fullFields, asciiFlags),
+    extractor: compileIndexExtractor(fullFields),
+  };
+}
+
+function createCompiledTableMeta(
+  tableName: string,
+  rawTable: RawTableSchema,
+  schemaValidation: boolean,
+  preExported: SchemaTableExport | null,
+): CompiledTableMeta {
+  const hasLiveAst =
+    rawTable.validator !== undefined && rawIsArray(rawTable.indexes);
+  return {
+    tableName,
+    rawTable,
+    schemaValidation,
+    hasLiveAst,
+    tableExport: preExported,
+    docValidator: null,
+    storedDocValidator: null,
+    writePlan: null,
+    indexes: null,
+    invalidIndexNames: null,
+    knownIndexCount: hasLiveAst ? rawTable.indexes!.length : -1,
+    knownSearchIndexCount: rawTable.searchIndexes?.length ?? -1,
+    knownVectorIndexCount: rawTable.vectorIndexes?.length ?? -1,
+  };
+}
+
+export function getCompiledTableMeta(
+  schema: ParsedSchema | null,
+  tableName: string,
+): CompiledTableMeta | null {
+  if (schema === null) {
+    return null;
+  }
+  let meta = schema.compiledTables.get(tableName);
+  if (meta !== undefined) {
+    return meta;
+  }
+  const rawTable = schema.capturedTables.get(tableName);
+  if (rawTable === undefined) {
+    return null;
+  }
+  meta = createCompiledTableMeta(
+    tableName,
+    rawTable,
+    schema.schemaValidation,
+    null,
+  );
+  schema.compiledTables.set(tableName, meta);
+  return meta;
+}
+
+function syncTableIndexes(meta: CompiledTableMeta): Map<string, CompiledIndexMeta> {
+  if (meta.hasLiveAst) {
+    const rawIndexes = meta.rawTable.indexes!;
+    if (meta.indexes === null) {
+      const idxMap = new RawMap<string, CompiledIndexMeta>();
+      let invalidNames: Set<string> | null = null;
+      for (let i = 0; i < rawIndexes.length; i++) {
+        const idx = rawIndexes[i]!;
+        const name = idx.indexDescriptor;
+        if (!isValidIdentifier(name)) {
+          if (invalidNames === null) invalidNames = new RawSet();
+          invalidNames.add(name);
+          continue;
+        }
+        if (!idxMap.has(name)) {
+          idxMap.set(name, buildCompiledIndex(meta, idx));
+        }
+      }
+      meta.indexes = idxMap;
+      meta.invalidIndexNames = invalidNames;
+      meta.knownIndexCount = rawIndexes.length;
+      return idxMap;
+    }
+    if (rawIndexes.length !== meta.knownIndexCount) {
+      meta.tableExport = null;
+      if (rawIndexes.length > meta.knownIndexCount && meta.knownIndexCount >= 0) {
+        for (let i = meta.knownIndexCount; i < rawIndexes.length; i++) {
+          const idx = rawIndexes[i]!;
+          const name = idx.indexDescriptor;
+          if (!isValidIdentifier(name)) {
+            if (meta.invalidIndexNames === null) {
+              meta.invalidIndexNames = new RawSet();
+            }
+            meta.invalidIndexNames.add(name);
+            continue;
+          }
+          if (!meta.indexes.has(name)) {
+            meta.indexes.set(name, buildCompiledIndex(meta, idx));
+          }
+        }
+      } else {
+        const idxMap = new RawMap<string, CompiledIndexMeta>();
+        let invalidNames: Set<string> | null = null;
+        for (let i = 0; i < rawIndexes.length; i++) {
+          const idx = rawIndexes[i]!;
+          const name = idx.indexDescriptor;
+          if (!isValidIdentifier(name)) {
+            if (invalidNames === null) invalidNames = new RawSet();
+            invalidNames.add(name);
+            continue;
+          }
+          if (!idxMap.has(name)) {
+            idxMap.set(name, buildCompiledIndex(meta, idx));
+          }
+        }
+        meta.indexes = idxMap;
+        meta.invalidIndexNames = invalidNames;
+      }
+      meta.knownIndexCount = rawIndexes.length;
+    }
+    return meta.indexes;
+  }
+  if (meta.indexes === null) {
+    const exported = getTableExport(meta);
+    const idxMap = new RawMap<string, CompiledIndexMeta>();
+    for (let i = 0; i < exported.indexes.length; i++) {
+      const idx = exported.indexes[i]!;
+      if (!idxMap.has(idx.indexDescriptor)) {
+        idxMap.set(idx.indexDescriptor, buildCompiledIndex(meta, idx));
+      }
+    }
+    meta.indexes = idxMap;
+  }
+  return meta.indexes;
+}
+
+export function getCompiledIndexMeta(
+  schema: ParsedSchema | null,
+  tableName: string,
+  indexName: string,
+): CompiledIndexMeta | null {
+  if (indexName === "by_id") {
+    return BY_ID_INDEX_META;
+  }
+  if (indexName === "by_creation_time") {
+    return BY_CREATION_TIME_INDEX_META;
+  }
+  const meta = getCompiledTableMeta(schema, tableName);
+  if (meta === null) {
+    return null;
+  }
+  const idxMap = syncTableIndexes(meta);
+  if (meta.invalidIndexNames !== null && meta.invalidIndexNames.has(indexName)) {
+    throw new Error(
+      `Index names must be valid identifiers, got "${indexName}"`,
+    );
+  }
+  return idxMap.get(indexName) ?? null;
+}
+
+export function allSchemaIndexesMaterialized(
+  schema: ParsedSchema | null,
+  tableName: string,
+  materialized: ReadonlyMap<CompiledIndexMeta, unknown> | null,
+): boolean {
+  const meta = getCompiledTableMeta(schema, tableName);
+  if (meta === null) {
+    return true;
+  }
+  const rawCount = meta.hasLiveAst
+    ? meta.rawTable.indexes!.length
+    : getTableExport(meta).indexes.length;
+  if (rawCount === 0) {
+    return true;
+  }
+  if (materialized === null) {
+    return false;
+  }
+  const idxMap = syncTableIndexes(meta);
+  if (idxMap.size === 0) {
+    return true;
+  }
+  if (materialized.size < idxMap.size) {
+    return false;
+  }
+  for (const idxMeta of idxMap.values()) {
+    if (!materialized.has(idxMeta)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function getWritePlan(
+  schema: ParsedSchema | null,
+  tableName: string,
+): WritePlan {
+  if (schema === null) {
+    return UNVALIDATED_WRITE_PLAN;
+  }
+  const meta = getCompiledTableMeta(schema, tableName);
+  if (meta === null) {
+    return UNVALIDATED_WRITE_PLAN;
+  }
+  if (meta.writePlan === null) {
+    meta.writePlan = createWritePlan(
+      schema.schemaValidation ? getTableExport(meta).documentType : null,
+    );
+  }
+  return meta.writePlan;
+}
+
+function createLazyTablesView(
+  parsed: {
+    schemaValidation: boolean;
+    capturedTables: ReadonlyMap<string, RawTableSchema>;
+    tableNames: readonly string[];
+    compiledTables: Map<string, CompiledTableMeta>;
+  },
+): ReadonlyMap<string, SchemaTableExport> {
+  const getExport = (name: string): SchemaTableExport | undefined => {
+    let meta = parsed.compiledTables.get(name);
+    if (meta === undefined) {
+      const rawTable = parsed.capturedTables.get(name);
+      if (rawTable === undefined) {
+        return undefined;
+      }
+      meta = createCompiledTableMeta(
+        name,
+        rawTable,
+        parsed.schemaValidation,
+        null,
+      );
+      parsed.compiledTables.set(name, meta);
+    }
+    return getTableExport(meta);
+  };
+
+  return {
+    get size(): number {
+      return parsed.tableNames.length;
+    },
+    has(name: string): boolean {
+      return parsed.capturedTables.has(name);
+    },
+    get(name: string): SchemaTableExport | undefined {
+      return getExport(name);
+    },
+    forEach(
+      cb: (
+        value: SchemaTableExport,
+        key: string,
+        map: ReadonlyMap<string, SchemaTableExport>,
+      ) => void,
+      thisArg?: unknown,
+    ): void {
+      const names = parsed.tableNames;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]!;
+        cb.call(thisArg, getExport(name)!, name, this);
+      }
+    },
+    *keys(): MapIterator<string> {
+      const names = parsed.tableNames;
+      for (let i = 0; i < names.length; i++) {
+        yield names[i]!;
+      }
+    },
+    *values(): MapIterator<SchemaTableExport> {
+      const names = parsed.tableNames;
+      for (let i = 0; i < names.length; i++) {
+        yield getExport(names[i]!)!;
+      }
+    },
+    *entries(): MapIterator<[string, SchemaTableExport]> {
+      const names = parsed.tableNames;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]!;
+        yield [name, getExport(name)!];
+      }
+    },
+    [Symbol.iterator](): MapIterator<[string, SchemaTableExport]> {
+      return this.entries();
+    },
+  };
+}
+
+function isParsedSchemaFresh(
+  cached: ParsedSchema,
+  rawSchema: RawSchemaDefinition,
+): boolean {
+  if (cached.schemaValidation !== (rawSchema.schemaValidation !== false)) {
+    return false;
+  }
+  const rawTables = rawSchema.tables;
+  const names = cached.tableNames;
+  const refs = cached.rawTableRefs;
+  const idxCounts = cached.indexCounts;
+  const searchCounts = cached.searchIndexCounts;
+  const vecCounts = cached.vectorIndexCounts;
+  let count = 0;
+  for (const name in rawTables) {
+    if (!rawHasOwn.call(rawTables, name)) {
+      continue;
+    }
+    if (count >= names.length || names[count] !== name) {
+      return false;
+    }
+    const rawTable = rawTables[name]!;
+    if (rawTable !== refs[count]) {
+      return false;
+    }
+    if ((rawTable.indexes?.length ?? -1) !== idxCounts[count]) {
+      return false;
+    }
+    if ((rawTable.searchIndexes?.length ?? -1) !== searchCounts[count]) {
+      return false;
+    }
+    if ((rawTable.vectorIndexes?.length ?? -1) !== vecCounts[count]) {
+      return false;
+    }
+    count += 1;
+  }
+  return count === names.length;
+}
+
 const parsedSchemaCache = new WeakMap<object, ParsedSchema>();
 
 export function exportSchemaTables(
@@ -1020,85 +1869,90 @@ export function exportSchemaTables(
   if (schema === null) {
     return null;
   }
+  const rawSchema = schema as unknown as RawSchemaDefinition;
   const cached = parsedSchemaCache.get(schema);
-  if (cached !== undefined) {
+  if (cached !== undefined && isParsedSchemaFresh(cached, rawSchema)) {
     return cached;
   }
 
-  const rawSchema = schema as unknown as {
-    schemaValidation?: boolean;
-    tables: Record<string, { export: () => SchemaTableExport }>;
-  };
-  const tables = new Map<string, SchemaTableExport>();
-  const rawTableEntries = rawEntries(rawSchema.tables);
-  for (let i = 0; i < rawTableEntries.length; i++) {
-    const [name, tableSchema] = rawTableEntries[i]!;
-    tables.set(name, tableSchema.export());
-  }
-
-  validateSchemaTables(tables);
-
   const schemaValidation = rawSchema.schemaValidation !== false;
-  const indexFieldsByTable = new Map<string, Map<string, string[]>>();
-  const indexComparatorsByTable = new Map<
-    string,
-    Map<string, IndexKeyComparator>
-  >();
-  const indexExtractorsByTable = new Map<
-    string,
-    Map<string, IndexKeyExtractor>
-  >();
-  const docValidators = new Map<string, CompiledValidator>();
-  const storedDocValidators = new Map<string, CompiledValidator>();
+  const rawTableEntries = rawEntries(rawSchema.tables);
+  const tableCount = rawTableEntries.length;
+  const capturedTables = new RawMap<string, RawTableSchema>();
+  const tableNames = new Array<string>(tableCount);
+  const rawTableRefs = new Array<RawTableSchema>(tableCount);
+  const indexCounts = new Array<number>(tableCount);
+  const searchIndexCounts = new Array<number>(tableCount);
+  const vectorIndexCounts = new Array<number>(tableCount);
+  const compiledTables = new RawMap<string, CompiledTableMeta>();
 
-  for (const [tableName, tableExport] of tables) {
-    const idxMap = new Map<string, string[]>();
-    const cmpMap = new Map<string, IndexKeyComparator>();
-    const extMap = new Map<string, IndexKeyExtractor>();
+  for (let i = 0; i < tableCount; i++) {
+    const [tableName, tableSchema] = rawTableEntries[i]!;
+    capturedTables.set(tableName, tableSchema);
+    tableNames[i] = tableName;
+    rawTableRefs[i] = tableSchema;
+    indexCounts[i] = tableSchema.indexes?.length ?? -1;
+    searchIndexCounts[i] = tableSchema.searchIndexes?.length ?? -1;
+    vectorIndexCounts[i] = tableSchema.vectorIndexes?.length ?? -1;
 
-    idxMap.set("by_id", BY_ID_INDEX_FIELDS);
-    cmpMap.set("by_id", compileIndexComparator(BY_ID_INDEX_FIELDS, [true]));
-    extMap.set("by_id", compileIndexExtractor(BY_ID_INDEX_FIELDS));
-
-    idxMap.set("by_creation_time", BY_CREATION_TIME_INDEX_FIELDS);
-    cmpMap.set("by_creation_time", BY_CREATION_TIME_COMPARATOR);
-    extMap.set("by_creation_time", BY_CREATION_TIME_EXTRACTOR);
-
-    for (let i = 0; i < tableExport.indexes.length; i++) {
-      const idx = tableExport.indexes[i]!;
-      const fullFields = idx.fields.concat(["_creationTime", "_id"]);
-      idxMap.set(idx.indexDescriptor, fullFields);
-      const asciiFlags = fullFields.map((f) =>
-        isFieldAsciiGuaranteed(tableExport.documentType, f, schemaValidation),
+    if (!isValidIdentifier(tableName)) {
+      throw new Error(
+        `Table names must be valid identifiers, got "${tableName}"`,
       );
-      cmpMap.set(
-        idx.indexDescriptor,
-        compileIndexComparator(fullFields, asciiFlags),
-      );
-      extMap.set(idx.indexDescriptor, compileIndexExtractor(fullFields));
     }
-    indexFieldsByTable.set(tableName, idxMap);
-    indexComparatorsByTable.set(tableName, cmpMap);
-    indexExtractorsByTable.set(tableName, extMap);
-    docValidators.set(
-      tableName,
-      compileValidator(tableExport.documentType, false),
-    );
-    storedDocValidators.set(
-      tableName,
-      compileValidator(tableExport.documentType, true),
-    );
+
+    if (
+      tableSchema.validator !== undefined &&
+      rawIsArray(tableSchema.indexes) &&
+      validateLiveValidatorTree(tableSchema.validator)
+    ) {
+      validateLiveFieldNames(tableSchema.validator);
+      validateLiveValidatorDefinition(tableSchema.validator);
+      for (let j = 0; j < tableSchema.indexes.length; j++) {
+        const indexDescriptor = tableSchema.indexes[j]!.indexDescriptor;
+        if (!isValidIdentifier(indexDescriptor)) {
+          throw new Error(
+            `Index names must be valid identifiers, got "${indexDescriptor}"`,
+          );
+        }
+      }
+    } else {
+      const exported = tableSchema.export();
+      validateFieldNames(exported.documentType);
+      validateValidatorDefinition(exported.documentType);
+      for (let j = 0; j < exported.indexes.length; j++) {
+        const indexDescriptor = exported.indexes[j]!.indexDescriptor;
+        if (!isValidIdentifier(indexDescriptor)) {
+          throw new Error(
+            `Index names must be valid identifiers, got "${indexDescriptor}"`,
+          );
+        }
+      }
+      compiledTables.set(
+        tableName,
+        createCompiledTableMeta(
+          tableName,
+          tableSchema,
+          schemaValidation,
+          exported,
+        ),
+      );
+    }
   }
 
   const parsed: ParsedSchema = {
     schemaValidation,
-    tables,
-    indexFieldsByTable,
-    indexComparatorsByTable,
-    indexExtractorsByTable,
-    docValidators,
-    storedDocValidators,
+    capturedTables,
+    tableNames,
+    rawTableRefs,
+    indexCounts,
+    searchIndexCounts,
+    vectorIndexCounts,
+    compiledTables,
+    tables: null as unknown as ReadonlyMap<string, SchemaTableExport>,
   };
+  (parsed as { tables: ReadonlyMap<string, SchemaTableExport> }).tables =
+    createLazyTablesView(parsed);
   parsedSchemaCache.set(schema, parsed);
   return parsed;
 }
@@ -1109,17 +1963,35 @@ export function validateDocument(
   doc: Record<string, unknown>,
   skipPendingResolve = false,
   allowSystemFields = false,
+  isNormalized = false,
 ): void {
   if (schema === null || !schema.schemaValidation) {
     return;
   }
-  const compiled = (
-    allowSystemFields ? schema.storedDocValidators : schema.docValidators
-  ).get(tableName);
-  if (compiled === undefined) {
+  const meta = getCompiledTableMeta(schema, tableName);
+  if (meta === null) {
     return;
   }
-  const err = compiled(skipPendingResolve ? doc : resolvePendingValues(doc));
+  let compiled: CompiledValidator;
+  if (allowSystemFields) {
+    if (meta.storedDocValidator === null) {
+      meta.storedDocValidator = compileValidator(
+        getTableExport(meta).documentType,
+        true,
+      );
+    }
+    compiled = meta.storedDocValidator;
+  } else {
+    if (meta.docValidator === null) {
+      meta.docValidator = compileValidator(
+        getTableExport(meta).documentType,
+        false,
+      );
+    }
+    compiled = meta.docValidator;
+  }
+  const target = skipPendingResolve ? doc : resolvePendingValues(doc);
+  const err = compiled(target, isNormalized);
   if (err !== null) {
     throw new Error(err);
   }
@@ -1130,8 +2002,10 @@ export function validateFunctionArgs(
   args: unknown,
   udfPath: string,
   allowPendingValues: boolean,
+  knownNoPending = false,
+  isNormalized = false,
 ): void {
-  if (!allowPendingValues && hasPendingValues(args)) {
+  if (!knownNoPending && !allowPendingValues && hasPendingValues(args)) {
     throw new Error(
       `Invalid arguments for "${udfPath}": an unresolved ` +
         `placeholder value can only be passed to a query or mutation ` +
@@ -1139,7 +2013,8 @@ export function validateFunctionArgs(
     );
   }
   const compiled = compileValidator(validatorJson, false);
-  const err = compiled(resolvePendingValues(args));
+  const resolved = knownNoPending ? args : resolvePendingValues(args);
+  const err = compiled(resolved, isNormalized);
   if (err !== null) {
     throw new Error(err);
   }
@@ -1150,12 +2025,15 @@ export function validateFunctionReturn(
   value: unknown,
   udfType: "query" | "mutation" | "action",
   udfPath: string,
+  knownNoPending = false,
+  isNormalized = false,
 ): void {
   if (validatorJson === null) {
     return;
   }
   const compiled = compileValidator(validatorJson, false);
-  const err = compiled(resolvePendingValues(value));
+  const resolved = knownNoPending ? value : resolvePendingValues(value);
+  const err = compiled(resolved, isNormalized);
   if (err !== null) {
     const cause = new Error(err);
     throw new Error(

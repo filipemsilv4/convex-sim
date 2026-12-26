@@ -1,3 +1,5 @@
+import { RawMath } from "./intrinsics.js";
+
 export type BTreeBound<K> = {
   key: K;
   inclusive: boolean;
@@ -144,8 +146,8 @@ function buildBottomUpRoot<K, V>(
     return makeLeaf(owner, keys.slice(), values.slice());
   }
 
-  const numLeaves = Math.ceil(n / MAX_LEAF_KEYS);
-  const baseLeaf = Math.floor(n / numLeaves);
+  const numLeaves = RawMath.ceil(n / MAX_LEAF_KEYS);
+  const baseLeaf = RawMath.floor(n / numLeaves);
   const remLeaf = n % numLeaves;
 
   let level: BTreeNode<K, V>[] = new Array(numLeaves);
@@ -166,8 +168,8 @@ function buildBottomUpRoot<K, V>(
     if (m <= MAX_CHILDREN) {
       return makeInternal(owner, minKeys.slice(1), level, sumCounts(level));
     }
-    const numParents = Math.ceil(m / MAX_CHILDREN);
-    const baseChildren = Math.floor(m / numParents);
+    const numParents = RawMath.ceil(m / MAX_CHILDREN);
+    const baseChildren = RawMath.floor(m / numParents);
     const remChildren = m % numParents;
     const nextLevel: BTreeNode<K, V>[] = new Array(numParents);
     const nextMinKeys: K[] = new Array(numParents);
@@ -672,6 +674,12 @@ interface InsertScratch<K, V> {
   inserted: boolean;
 }
 
+const SHARED_INSERT_SCRATCH: InsertScratch<unknown, unknown> = {
+  splitRight: null,
+  promotedKey: undefined,
+  inserted: false,
+};
+
 function readSplitRight<K, V>(
   scratch: InsertScratch<K, V>,
 ): BTreeNode<K, V> | null {
@@ -700,7 +708,7 @@ function insertIntoLeaf<K, V>(
     }
     return makeLeaf(owner, targetKeys, targetValues);
   }
-  const mid = nextLen >> 1;
+  const mid = idx === nextLen - 1 ? MAX_LEAF_KEYS : nextLen >> 1;
   const rightKeys = targetKeys.slice(mid);
   const rightValues = targetValues.slice(mid);
   targetKeys.length = mid;
@@ -1018,6 +1026,7 @@ interface SeekPosition<K, V> {
   readonly leafIdx: number;
   readonly altBranchNode: InternalNode<K, V> | null;
   readonly altBranchChildIdx: number;
+  readonly jumped: boolean;
 }
 
 function seekAscPosition<K, V>(
@@ -1044,6 +1053,7 @@ function seekAscPosition<K, V>(
       : lower.inclusive
         ? findLower(leaf.keys, lower.key)
         : findUpper(leaf.keys, lower.key);
+  let jumped = false;
   if (leafIdx >= leaf.keys.length) {
     if (altBranchNode === null) {
       return null;
@@ -1051,8 +1061,10 @@ function seekAscPosition<K, V>(
     leaf = firstLeafOf(altBranchNode.children[altBranchChildIdx]!);
     leafIdx = 0;
     altBranchNode = null;
+    altBranchChildIdx = 0;
+    jumped = true;
   }
-  return { leaf, leafIdx, altBranchNode, altBranchChildIdx };
+  return { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped };
 }
 
 function seekDescPosition<K, V>(
@@ -1084,6 +1096,7 @@ function seekDescPosition<K, V>(
       : (upper.inclusive
           ? findUpper(leaf.keys, upper.key)
           : findLower(leaf.keys, upper.key)) - 1;
+  let jumped = false;
   if (leafIdx < 0) {
     if (altBranchNode === null) {
       return null;
@@ -1091,19 +1104,128 @@ function seekDescPosition<K, V>(
     leaf = lastLeafOf(altBranchNode.children[altBranchChildIdx]!);
     leafIdx = leaf.keys.length - 1;
     altBranchNode = null;
+    altBranchChildIdx = 0;
+    jumped = true;
   }
-  return { leaf, leafIdx, altBranchNode, altBranchChildIdx };
+  return { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped };
+}
+
+function walkAscRange<K, V>(
+  node: BTreeNode<K, V>,
+  lower: BTreeBound<K> | null,
+  upper: BTreeBound<K> | null,
+  findLower: (keys: readonly K[], target: K) => number,
+  findUpper: (keys: readonly K[], target: K) => number,
+  visit: (key: K, value: V) => boolean,
+): boolean {
+  if (node.kind === "leaf") {
+    const keys = node.keys;
+    const values = node.values;
+    const start =
+      lower === null
+        ? 0
+        : lower.inclusive
+          ? findLower(keys, lower.key)
+          : findUpper(keys, lower.key);
+    const end =
+      upper === null
+        ? keys.length
+        : upper.inclusive
+          ? findUpper(keys, upper.key)
+          : findLower(keys, upper.key);
+    for (let i = start; i < end; i++) {
+      if (!visit(keys[i]!, values[i]!)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const keys = node.keys;
+  const children = node.children;
+  const cStart = lower === null ? 0 : findUpper(keys, lower.key);
+  const cEnd =
+    upper === null
+      ? children.length - 1
+      : upper.inclusive
+        ? findUpper(keys, upper.key)
+        : findLower(keys, upper.key);
+  for (let c = cStart; c <= cEnd; c++) {
+    if (
+      !walkAscRange(
+        children[c]!,
+        c === cStart ? lower : null,
+        c === cEnd ? upper : null,
+        findLower,
+        findUpper,
+        visit,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function walkDescRange<K, V>(
+  node: BTreeNode<K, V>,
+  lower: BTreeBound<K> | null,
+  upper: BTreeBound<K> | null,
+  findLower: (keys: readonly K[], target: K) => number,
+  findUpper: (keys: readonly K[], target: K) => number,
+  visit: (key: K, value: V) => boolean,
+): boolean {
+  if (node.kind === "leaf") {
+    const keys = node.keys;
+    const values = node.values;
+    const start =
+      lower === null
+        ? 0
+        : lower.inclusive
+          ? findLower(keys, lower.key)
+          : findUpper(keys, lower.key);
+    const end =
+      upper === null
+        ? keys.length
+        : upper.inclusive
+          ? findUpper(keys, upper.key)
+          : findLower(keys, upper.key);
+    for (let i = end - 1; i >= start; i--) {
+      if (!visit(keys[i]!, values[i]!)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const keys = node.keys;
+  const children = node.children;
+  const cStart = lower === null ? 0 : findUpper(keys, lower.key);
+  const cEnd =
+    upper === null
+      ? children.length - 1
+      : upper.inclusive
+        ? findUpper(keys, upper.key)
+        : findLower(keys, upper.key);
+  for (let c = cEnd; c >= cStart; c--) {
+    if (
+      !walkDescRange(
+        children[c]!,
+        c === cStart ? lower : null,
+        c === cEnd ? upper : null,
+        findLower,
+        findUpper,
+        visit,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export class PersistentBTree<K, V> {
   private readonly _compare: (a: K, b: K) => number;
   private _root: BTreeNode<K, V> | null;
   private _owner: number;
-  private readonly _scratch: InsertScratch<K, V> = {
-    splitRight: null,
-    promotedKey: undefined,
-    inserted: false,
-  };
 
   constructor(
     compare: (a: K, b: K) => number,
@@ -1127,6 +1249,10 @@ export class PersistentBTree<K, V> {
 
   get size(): number {
     return this._root === null ? 0 : this._root.count;
+  }
+
+  freeze(): void {
+    this._owner = nextOwnerId++;
   }
 
   clone(): PersistentBTree<K, V> {
@@ -1160,26 +1286,30 @@ export class PersistentBTree<K, V> {
       this._root = makeLeaf(this._owner, [key], [value]);
       return this;
     }
-    const scratch = this._scratch;
-    scratch.splitRight = null;
-    scratch.inserted = false;
-    const nextNode = this._insertNode(this._root, key, value);
-    const right = readSplitRight(scratch);
-    if (right === null) {
-      scratch.promotedKey = undefined;
-      this._root = nextNode;
-      return this;
-    }
-    const promotedKey = scratch.promotedKey!;
+    const scratch = SHARED_INSERT_SCRATCH as InsertScratch<K, V>;
     scratch.splitRight = null;
     scratch.promotedKey = undefined;
-    this._root = makeInternal(
-      this._owner,
-      [promotedKey],
-      [nextNode, right],
-      nextNode.count + right.count,
-    );
-    return this;
+    scratch.inserted = false;
+    try {
+      const nextNode = this._insertNode(this._root, key, value, scratch);
+      const right = readSplitRight(scratch);
+      if (right === null) {
+        this._root = nextNode;
+        return this;
+      }
+      const promotedKey = scratch.promotedKey!;
+      this._root = makeInternal(
+        this._owner,
+        [promotedKey],
+        [nextNode, right],
+        nextNode.count + right.count,
+      );
+      return this;
+    } finally {
+      scratch.splitRight = null;
+      scratch.promotedKey = undefined;
+      scratch.inserted = false;
+    }
   }
 
   delete(key: K): PersistentBTree<K, V> {
@@ -1264,7 +1394,7 @@ export class PersistentBTree<K, V> {
     if (order === "asc") {
       const pos = seekAscPosition(root, lower, findLower, findUpper);
       if (pos === null) return null;
-      const { leaf, leafIdx, altBranchNode, altBranchChildIdx } = pos;
+      const { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped } = pos;
       const k1 = leaf.keys[leafIdx]!;
       if (!this._withinUpper(k1, upper)) return null;
       const first: [K, V] = [k1, leaf.values[leafIdx]!];
@@ -1281,13 +1411,26 @@ export class PersistentBTree<K, V> {
         if (this._withinUpper(k2, upper)) {
           second = [k2, nextLeaf.values[0]!];
         }
+      } else if (jumped) {
+        const nextPos = seekAscPosition(
+          root,
+          { key: k1, inclusive: false },
+          findLower,
+          findUpper,
+        );
+        if (nextPos !== null) {
+          const k2 = nextPos.leaf.keys[nextPos.leafIdx]!;
+          if (this._withinUpper(k2, upper)) {
+            second = [k2, nextPos.leaf.values[nextPos.leafIdx]!];
+          }
+        }
       }
       return { first, second };
     }
 
     const pos = seekDescPosition(root, upper, findLower, findUpper);
     if (pos === null) return null;
-    const { leaf, leafIdx, altBranchNode, altBranchChildIdx } = pos;
+    const { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped } = pos;
     const k1 = leaf.keys[leafIdx]!;
     if (!this._withinLower(k1, lower)) return null;
     const first: [K, V] = [k1, leaf.values[leafIdx]!];
@@ -1305,6 +1448,19 @@ export class PersistentBTree<K, V> {
       if (this._withinLower(k2, lower)) {
         second = [k2, prevLeaf.values[lastIdx]!];
       }
+    } else if (jumped) {
+      const prevPos = seekDescPosition(
+        root,
+        { key: k1, inclusive: false },
+        findLower,
+        findUpper,
+      );
+      if (prevPos !== null) {
+        const k2 = prevPos.leaf.keys[prevPos.leafIdx]!;
+        if (this._withinLower(k2, lower)) {
+          second = [k2, prevPos.leaf.values[prevPos.leafIdx]!];
+        }
+      }
     }
     return { first, second };
   }
@@ -1320,6 +1476,40 @@ export class PersistentBTree<K, V> {
     return order === "asc"
       ? new BTreeAscCursor(this._root, this._compare, lower, upper)
       : new BTreeDescCursor(this._root, this._compare, lower, upper);
+  }
+
+  rangeSnapshot(
+    lower: BTreeBound<K> | null,
+    upper: BTreeBound<K> | null,
+    order: "asc" | "desc",
+  ): BTreeRangeCursor<K, V> {
+    if (this._root === null || this._boundsInvalid(lower, upper)) {
+      return emptyCursor<K, V>();
+    }
+    this._owner = nextOwnerId++;
+    return order === "asc"
+      ? new BTreeAscCursor(this._root, this._compare, lower, upper)
+      : new BTreeDescCursor(this._root, this._compare, lower, upper);
+  }
+
+  forEachRange(
+    lower: BTreeBound<K> | null,
+    upper: BTreeBound<K> | null,
+    order: "asc" | "desc",
+    visit: (key: K, value: V) => boolean,
+  ): boolean {
+    const root = this._root;
+    if (root === null || this._boundsInvalid(lower, upper)) {
+      return true;
+    }
+    const compare = this._compare;
+    const findLower = (keys: readonly K[], target: K) =>
+      lowerBound(keys, target, compare);
+    const findUpper = (keys: readonly K[], target: K) =>
+      upperBound(keys, target, compare);
+    return order === "asc"
+      ? walkAscRange(root, lower, upper, findLower, findUpper, visit)
+      : walkDescRange(root, lower, upper, findLower, findUpper, visit);
   }
 
   countRange(lower: BTreeBound<K> | null, upper: BTreeBound<K> | null): number {
@@ -1362,6 +1552,7 @@ export class PersistentBTree<K, V> {
     node: BTreeNode<K, V>,
     key: K,
     value: V,
+    scratch: InsertScratch<K, V>,
   ): BTreeNode<K, V> {
     const compare = this._compare;
     const owner = this._owner;
@@ -1375,13 +1566,13 @@ export class PersistentBTree<K, V> {
       } else {
         idx = lowerBound(keys, key, compare);
         if (idx < len && compare(keys[idx]!, key) === 0) {
-          this._scratch.splitRight = null;
-          this._scratch.inserted = false;
+          scratch.splitRight = null;
+          scratch.inserted = false;
           return replaceLeafValue(node, idx, value, owner);
         }
       }
-      this._scratch.inserted = true;
-      return insertIntoLeaf(node, idx, key, value, owner, this._scratch);
+      scratch.inserted = true;
+      return insertIntoLeaf(node, idx, key, value, owner, scratch);
     }
 
     const keys = node.keys;
@@ -1390,8 +1581,13 @@ export class PersistentBTree<K, V> {
       len > 0 && compare(keys[len - 1]!, key) <= 0
         ? len
         : upperBound(keys, key, compare);
-    const childNode = this._insertNode(node.children[childIdx]!, key, value);
-    return insertIntoInternal(node, childIdx, childNode, owner, this._scratch);
+    const childNode = this._insertNode(
+      node.children[childIdx]!,
+      key,
+      value,
+      scratch,
+    );
+    return insertIntoInternal(node, childIdx, childNode, owner, scratch);
   }
 
   private _deleteNode(
@@ -1421,11 +1617,6 @@ export class PersistentBTree<K, V> {
 export class StringBTree<V, K extends string = string> {
   private _root: BTreeNode<K, V> | null;
   private _owner: number;
-  private readonly _scratch: InsertScratch<K, V> = {
-    splitRight: null,
-    promotedKey: undefined,
-    inserted: false,
-  };
 
   constructor(
     root: BTreeNode<K, V> | null = null,
@@ -1446,6 +1637,10 @@ export class StringBTree<V, K extends string = string> {
 
   get size(): number {
     return this._root === null ? 0 : this._root.count;
+  }
+
+  freeze(): void {
+    this._owner = nextOwnerId++;
   }
 
   clone(): StringBTree<V, K> {
@@ -1496,26 +1691,30 @@ export class StringBTree<V, K extends string = string> {
       this._root = makeLeaf(this._owner, [key], [value]);
       return this;
     }
-    const scratch = this._scratch;
-    scratch.splitRight = null;
-    scratch.inserted = false;
-    const nextNode = this._insertNode(this._root, key, value);
-    const right = readSplitRight(scratch);
-    if (right === null) {
-      scratch.promotedKey = undefined;
-      this._root = nextNode;
-      return this;
-    }
-    const promotedKey = scratch.promotedKey!;
+    const scratch = SHARED_INSERT_SCRATCH as InsertScratch<K, V>;
     scratch.splitRight = null;
     scratch.promotedKey = undefined;
-    this._root = makeInternal(
-      this._owner,
-      [promotedKey],
-      [nextNode, right],
-      nextNode.count + right.count,
-    );
-    return this;
+    scratch.inserted = false;
+    try {
+      const nextNode = this._insertNode(this._root, key, value, scratch);
+      const right = readSplitRight(scratch);
+      if (right === null) {
+        this._root = nextNode;
+        return this;
+      }
+      const promotedKey = scratch.promotedKey!;
+      this._root = makeInternal(
+        this._owner,
+        [promotedKey],
+        [nextNode, right],
+        nextNode.count + right.count,
+      );
+      return this;
+    } finally {
+      scratch.splitRight = null;
+      scratch.promotedKey = undefined;
+      scratch.inserted = false;
+    }
   }
 
   delete(key: K): StringBTree<V, K> {
@@ -1586,7 +1785,7 @@ export class StringBTree<V, K extends string = string> {
     if (order === "asc") {
       const pos = seekAscPosition(root, lower, strLowerBound, strUpperBound);
       if (pos === null) return null;
-      const { leaf, leafIdx, altBranchNode, altBranchChildIdx } = pos;
+      const { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped } = pos;
       const k1 = leaf.keys[leafIdx]!;
       if (
         upper !== null &&
@@ -1615,13 +1814,30 @@ export class StringBTree<V, K extends string = string> {
         ) {
           second = [k2, nextLeaf.values[0]!];
         }
+      } else if (jumped) {
+        const nextPos = seekAscPosition(
+          root,
+          { key: k1, inclusive: false },
+          strLowerBound,
+          strUpperBound,
+        );
+        if (nextPos !== null) {
+          const k2 = nextPos.leaf.keys[nextPos.leafIdx]!;
+          if (
+            upper === null ||
+            k2 < upper.key ||
+            (k2 === upper.key && upper.inclusive)
+          ) {
+            second = [k2, nextPos.leaf.values[nextPos.leafIdx]!];
+          }
+        }
       }
       return { first, second };
     }
 
     const pos = seekDescPosition(root, upper, strLowerBound, strUpperBound);
     if (pos === null) return null;
-    const { leaf, leafIdx, altBranchNode, altBranchChildIdx } = pos;
+    const { leaf, leafIdx, altBranchNode, altBranchChildIdx, jumped } = pos;
     const k1 = leaf.keys[leafIdx]!;
     if (
       lower !== null &&
@@ -1651,6 +1867,23 @@ export class StringBTree<V, K extends string = string> {
       ) {
         second = [k2, prevLeaf.values[lastIdx]!];
       }
+    } else if (jumped) {
+      const prevPos = seekDescPosition(
+        root,
+        { key: k1, inclusive: false },
+        strLowerBound,
+        strUpperBound,
+      );
+      if (prevPos !== null) {
+        const k2 = prevPos.leaf.keys[prevPos.leafIdx]!;
+        if (
+          lower === null ||
+          k2 > lower.key ||
+          (k2 === lower.key && lower.inclusive)
+        ) {
+          second = [k2, prevPos.leaf.values[prevPos.leafIdx]!];
+        }
+      }
     }
     return { first, second };
   }
@@ -1666,6 +1899,35 @@ export class StringBTree<V, K extends string = string> {
     return order === "asc"
       ? new StringBTreeAscCursor(this._root, lower, upper)
       : new StringBTreeDescCursor(this._root, lower, upper);
+  }
+
+  rangeSnapshot(
+    lower: BTreeBound<K> | null,
+    upper: BTreeBound<K> | null,
+    order: "asc" | "desc",
+  ): BTreeRangeCursor<K, V> {
+    if (this._root === null || this._boundsInvalid(lower, upper)) {
+      return emptyCursor<K, V>();
+    }
+    this._owner = nextOwnerId++;
+    return order === "asc"
+      ? new StringBTreeAscCursor(this._root, lower, upper)
+      : new StringBTreeDescCursor(this._root, lower, upper);
+  }
+
+  forEachRange(
+    lower: BTreeBound<K> | null,
+    upper: BTreeBound<K> | null,
+    order: "asc" | "desc",
+    visit: (key: K, value: V) => boolean,
+  ): boolean {
+    const root = this._root;
+    if (root === null || this._boundsInvalid(lower, upper)) {
+      return true;
+    }
+    return order === "asc"
+      ? walkAscRange(root, lower, upper, strLowerBound, strUpperBound, visit)
+      : walkDescRange(root, lower, upper, strLowerBound, strUpperBound, visit);
   }
 
   countRange(lower: BTreeBound<K> | null, upper: BTreeBound<K> | null): number {
@@ -1707,6 +1969,7 @@ export class StringBTree<V, K extends string = string> {
     node: BTreeNode<K, V>,
     key: K,
     value: V,
+    scratch: InsertScratch<K, V>,
   ): BTreeNode<K, V> {
     const owner = this._owner;
 
@@ -1719,21 +1982,26 @@ export class StringBTree<V, K extends string = string> {
       } else {
         idx = strLowerBound(keys, key);
         if (idx < len && keys[idx] === key) {
-          this._scratch.splitRight = null;
-          this._scratch.inserted = false;
+          scratch.splitRight = null;
+          scratch.inserted = false;
           return replaceLeafValue(node, idx, value, owner);
         }
       }
-      this._scratch.inserted = true;
-      return insertIntoLeaf(node, idx, key, value, owner, this._scratch);
+      scratch.inserted = true;
+      return insertIntoLeaf(node, idx, key, value, owner, scratch);
     }
 
     const keys = node.keys;
     const len = keys.length;
     const childIdx =
       len > 0 && keys[len - 1]! <= key ? len : strUpperBound(keys, key);
-    const childNode = this._insertNode(node.children[childIdx]!, key, value);
-    return insertIntoInternal(node, childIdx, childNode, owner, this._scratch);
+    const childNode = this._insertNode(
+      node.children[childIdx]!,
+      key,
+      value,
+      scratch,
+    );
+    return insertIntoInternal(node, childIdx, childNode, owner, scratch);
   }
 
   private _deleteNode(

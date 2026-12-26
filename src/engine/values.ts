@@ -5,18 +5,22 @@ import {
   type Value,
 } from "convex/values";
 import {
+  RawMap,
+  RawMath,
+  RawSet,
   hasEnumerableObjectProtoKeys,
-  rawAssign,
+  isArrayBuffer,
   rawDefineProperty,
-  rawGetOwnPropertySymbols,
   rawGetPrototypeOf,
   rawHasOwn,
   rawIsArray,
   rawKeys,
-  rawObjToString,
+  rawObjectIs,
   rawObjectProto,
 } from "./intrinsics.js";
 import type { DocEntry, NormalizeMode, StoredDocument } from "./types.js";
+
+export { isArrayBuffer };
 
 const MIN_INT64 = -9223372036854775808n;
 const MAX_COMMIT_TS = 9223372036854775807n;
@@ -52,17 +56,6 @@ export function isCommitTsPlaceholder(value: unknown): boolean {
     constructor?: { name?: string };
   } | null;
   return proto?.constructor?.name === "CommitTsPlaceholder";
-}
-
-export function isArrayBuffer(value: unknown): value is ArrayBuffer {
-  if (value instanceof ArrayBuffer) {
-    return true;
-  }
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    rawObjToString.call(value) === "[object ArrayBuffer]"
-  );
 }
 
 export function isSimpleObject(
@@ -148,8 +141,8 @@ function compareNumbers(a: number, b: number): number {
   }
   if (a === b) {
     if (a === 0) {
-      const aNeg = Object.is(a, -0);
-      const bNeg = Object.is(b, -0);
+      const aNeg = rawObjectIs(a, -0);
+      const bNeg = rawObjectIs(b, -0);
       return aNeg === bNeg ? 0 : aNeg ? -1 : 1;
     }
     return 0;
@@ -177,8 +170,8 @@ export function compareValues(
 ): number {
   if (a === b) {
     if (typeof a === "number" && a === 0) {
-      const aNeg = Object.is(a, -0);
-      const bNeg = Object.is(b, -0);
+      const aNeg = rawObjectIs(a, -0);
+      const bNeg = rawObjectIs(b, -0);
       return aNeg === bNeg ? 0 : aNeg ? -1 : 1;
     }
     return 0;
@@ -279,8 +272,8 @@ export function compareKeyTuples(
     const vb = b[i];
     if (va === vb) {
       if (typeof va === "number" && va === 0) {
-        const aNeg = Object.is(va, -0);
-        const bNeg = Object.is(vb, -0);
+        const aNeg = rawObjectIs(va, -0);
+        const bNeg = rawObjectIs(vb, -0);
         if (aNeg !== bNeg) {
           return aNeg ? -1 : 1;
         }
@@ -314,7 +307,7 @@ const MAX_IDENTIFIER_LEN = 1024;
 const MAX_VALUE_FOR_ERROR_LEN = 16384;
 const MAX_VALIDATED_KEYS = 4096;
 
-const validatedKeySet = new Set<string>();
+const validatedKeySet = new RawSet<string>();
 
 function isValidObjectFieldNameFast(k: string): boolean {
   if (validatedKeySet.has(k)) {
@@ -409,9 +402,199 @@ export function sortKeys(keys: string[]): void {
   }
 }
 
+const parseJson = JSON.parse;
+const stringifyJson = JSON.stringify;
+
+const MAX_SHAPE_NODES = 2048;
+const MAX_SHAPE_KEYS = 128;
+
+export interface KeyShape {
+  readonly keys: readonly string[];
+  readonly sortedKeys: readonly string[];
+  readonly sortedTemplate: Record<string, unknown>;
+  readonly keyBytes: number;
+  readonly hasSystemKeys: boolean;
+  readonly allKeysAfterId: boolean;
+  readonly isAlreadySorted: boolean;
+  docTemplate: StoredDocument | null;
+  docKeyBytes: number;
+  userKeys: readonly string[] | null;
+}
+
+interface ShapeNode {
+  readonly depth: number;
+  lastKey: string | null;
+  lastNode: ShapeNode | null;
+  next: Map<string, ShapeNode> | null;
+  shape: KeyShape | null;
+}
+
+function makeShapeNode(depth: number): ShapeNode {
+  return {
+    depth,
+    lastKey: null,
+    lastNode: null,
+    next: null,
+    shape: null,
+  };
+}
+
+const SHAPE_ROOT = makeShapeNode(0);
+let shapeNodeCount = 0;
+
+function isShapeTrieKey(k: string): boolean {
+  const len = k.length;
+  if (len === 0 || len > MAX_IDENTIFIER_LEN || k === "__proto__") {
+    return false;
+  }
+  const c0 = k.charCodeAt(0);
+  if (c0 === 36 || (c0 >= 48 && c0 <= 57)) {
+    return false;
+  }
+  for (let i = 0; i < len; i++) {
+    const c = k.charCodeAt(i);
+    if (c < 32 || c >= 127) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stepShapeNode(node: ShapeNode, k: string): ShapeNode | null {
+  if (node.lastKey === k) {
+    return node.lastNode;
+  }
+  let child = node.next?.get(k);
+  if (child === undefined) {
+    if (
+      shapeNodeCount >= MAX_SHAPE_NODES ||
+      node.depth >= MAX_SHAPE_KEYS ||
+      !isShapeTrieKey(k)
+    ) {
+      return null;
+    }
+    shapeNodeCount += 1;
+    child = makeShapeNode(node.depth + 1);
+    if (node.next === null) {
+      node.next = new RawMap();
+    }
+    node.next.set(k, child);
+  }
+  node.lastKey = k;
+  node.lastNode = child;
+  return child;
+}
+
+function buildNullTemplate(
+  sortedKeys: readonly string[],
+): Record<string, unknown> {
+  const len = sortedKeys.length;
+  if (len === 0) {
+    return {};
+  }
+  const parts = new Array<string>(len);
+  for (let i = 0; i < len; i++) {
+    parts[i] = `${stringifyJson(sortedKeys[i])}:null`;
+  }
+  return parseJson(`{${parts.join(",")}}`) as Record<string, unknown>;
+}
+
+function materializeKeyShape(
+  node: ShapeNode,
+  keysBuf: readonly string[],
+  count: number,
+): KeyShape | null {
+  if (node.shape !== null) {
+    return node.shape;
+  }
+  const keys = new Array<string>(count);
+  let keyBytes = 0;
+  let hasSystemKeys = false;
+  let isAlreadySorted = true;
+  for (let i = 0; i < count; i++) {
+    const k = keysBuf[i]!;
+    keys[i] = k;
+    keyBytes += k.length + 1;
+    if (k === "_id" || k === "_creationTime") {
+      hasSystemKeys = true;
+    }
+    if (i > 0 && keys[i - 1]! > k) {
+      isAlreadySorted = false;
+    }
+  }
+  const sorted = isAlreadySorted ? keys : keys.slice();
+  if (!isAlreadySorted) {
+    sortKeys(sorted);
+  }
+  const sortedTemplate = buildNullTemplate(sorted);
+  if (rawKeys(sortedTemplate).length !== count) {
+    return null;
+  }
+  const allKeysAfterId = count === 0 || sorted[0]! > "_id";
+  const shape: KeyShape = {
+    keys,
+    sortedKeys: sorted,
+    sortedTemplate,
+    keyBytes,
+    hasSystemKeys,
+    allKeysAfterId,
+    isAlreadySorted,
+    docTemplate: null,
+    docKeyBytes: 0,
+    userKeys: null,
+  };
+  node.shape = shape;
+  return shape;
+}
+
+export function resolveKeyShapeFromKeys(
+  keys: readonly string[],
+  count = keys.length,
+): KeyShape | null {
+  let node: ShapeNode | null = SHAPE_ROOT;
+  for (let i = 0; i < count; i++) {
+    node = stepShapeNode(node, keys[i]!);
+    if (node === null) {
+      return null;
+    }
+  }
+  return node.shape ?? materializeKeyShape(node, keys, count);
+}
+
+export function getDocTemplate(shape: KeyShape): StoredDocument {
+  if (shape.docTemplate !== null) {
+    return shape.docTemplate;
+  }
+  let userKeys: readonly string[];
+  let docKeyBytes: number;
+  if (!shape.hasSystemKeys) {
+    userKeys = shape.keys;
+    docKeyBytes = shape.keyBytes;
+  } else {
+    const filtered: string[] = [];
+    let bytes = 0;
+    for (let i = 0; i < shape.keys.length; i++) {
+      const k = shape.keys[i]!;
+      if (k !== "_id" && k !== "_creationTime") {
+        filtered.push(k);
+        bytes += k.length + 1;
+      }
+    }
+    userKeys = filtered;
+    docKeyBytes = bytes;
+  }
+  const all = userKeys.concat(["_creationTime", "_id"]);
+  sortKeys(all);
+  const tpl = buildNullTemplate(all) as StoredDocument;
+  shape.userKeys = userKeys;
+  shape.docKeyBytes = docKeyBytes;
+  shape.docTemplate = tpl;
+  return tpl;
+}
+
 function stringifyValueForError(value: unknown): string {
   try {
-    const str = JSON.stringify(value, (_key, v: unknown) => {
+    const str = stringifyJson(value, (_key, v: unknown) => {
       if (v === undefined) return "undefined";
       if (typeof v === "function") return "[Function]";
       if (typeof v === "symbol") return String(v);
@@ -493,10 +676,117 @@ function pendingCommitTsError(mode: NormalizeMode): Error {
   }
 }
 
-const RETRY_WITH_PATHS = new Error();
+const ANCESTOR_SET_THRESHOLD = 16;
 
-const sharedAncestors = new Set<object>();
+class AncestorTracker {
+  readonly stack: (object | undefined)[] = [];
+  readonly pathSegments: (string | number)[] = [];
+  length = 0;
+  set: Set<object> | null = null;
+
+  has(obj: object): boolean {
+    const len = this.length;
+    if (len === 0) {
+      return false;
+    }
+    if (this.set !== null) {
+      return this.set.has(obj);
+    }
+    const stack = this.stack;
+    for (let i = 0; i < len; i++) {
+      if (stack[i] === obj) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  push(obj: object): void {
+    const len = this.length;
+    this.stack[len] = obj;
+    this.length = len + 1;
+    if (this.set !== null) {
+      this.set.add(obj);
+    } else if (len + 1 > ANCESTOR_SET_THRESHOLD) {
+      const s = new RawSet<object>();
+      const stack = this.stack;
+      for (let i = 0; i <= len; i++) {
+        s.add(stack[i]!);
+      }
+      this.set = s;
+    }
+  }
+
+  pop(obj: object): void {
+    const nextLen = this.length - 1;
+    this.length = nextLen;
+    this.stack[nextLen] = undefined;
+    if (this.set !== null) {
+      this.set.delete(obj);
+      if (nextLen === 0) {
+        this.set = null;
+      }
+    }
+  }
+
+  formatPath(depth: number): string {
+    if (depth === 0) {
+      return "";
+    }
+    let out = "";
+    const segs = this.pathSegments;
+    for (let i = 0; i < depth; i++) {
+      const seg = segs[i];
+      if (typeof seg === "number") {
+        out += `[${seg}]`;
+      } else {
+        out += `.${seg as string}`;
+      }
+    }
+    return out;
+  }
+
+  clear(): void {
+    const stack = this.stack;
+    const len = this.length;
+    for (let i = 0; i < len; i++) {
+      stack[i] = undefined;
+    }
+    this.length = 0;
+    this.set = null;
+    if (this.pathSegments.length > 0) {
+      this.pathSegments.length = 0;
+    }
+  }
+}
+
+const sharedAncestors = new AncestorTracker();
 let ancestorsInUse = false;
+
+const sharedScratchKeys: string[] = [];
+const sharedScratchVals: unknown[] = [];
+let scratchBusy = false;
+
+interface NormalizeState {
+  hadPending: boolean;
+  size: number;
+  isFlat: boolean;
+  nestedKeys: string[] | null;
+  allKeysAfterId: boolean;
+  hadSystemKeys: boolean;
+  measureStrings: boolean;
+}
+
+const sharedNormalizeState: NormalizeState = {
+  hadPending: false,
+  size: 0,
+  isFlat: true,
+  nestedKeys: null,
+  allKeysAfterId: true,
+  hadSystemKeys: false,
+  measureStrings: true,
+};
+let normalizeStateInUse = false;
 
 export const lastNormalizeMeta: {
   hadPending: boolean;
@@ -514,20 +804,77 @@ export const lastNormalizeMeta: {
   hadSystemKeys: false,
 };
 
+function publishNormalizeMeta(state: NormalizeState): void {
+  lastNormalizeMeta.hadPending = state.hadPending;
+  lastNormalizeMeta.size = state.size;
+  lastNormalizeMeta.isFlat = state.isFlat;
+  lastNormalizeMeta.nestedKeys = state.nestedKeys;
+  lastNormalizeMeta.allKeysAfterId = state.allKeysAfterId;
+  lastNormalizeMeta.hadSystemKeys = state.hadSystemKeys;
+}
+
+function sortKeyValPairs(
+  keys: string[],
+  vals: unknown[],
+  len: number,
+): void {
+  if (len <= 1) {
+    return;
+  }
+  let sorted = true;
+  for (let i = 1; i < len; i++) {
+    if (keys[i - 1]! > keys[i]!) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) {
+    return;
+  }
+  if (len <= 16) {
+    for (let i = 1; i < len; i++) {
+      const ck = keys[i]!;
+      const cv = vals[i];
+      let j = i - 1;
+      while (j >= 0 && keys[j]! > ck) {
+        keys[j + 1] = keys[j]!;
+        vals[j + 1] = vals[j];
+        j--;
+      }
+      keys[j + 1] = ck;
+      vals[j + 1] = cv;
+    }
+    return;
+  }
+  const perm = new Array<number>(len);
+  for (let i = 0; i < len; i++) {
+    perm[i] = i;
+  }
+  perm.sort((a, b) => (keys[a]! < keys[b]! ? -1 : keys[a]! > keys[b]! ? 1 : 0));
+  const sortedK = new Array<string>(len);
+  const sortedV = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    const idx = perm[i]!;
+    sortedK[i] = keys[idx]!;
+    sortedV[i] = vals[idx];
+  }
+  for (let i = 0; i < len; i++) {
+    keys[i] = sortedK[i]!;
+    vals[i] = sortedV[i];
+  }
+}
+
 function normalizeInner(
   value: unknown,
   originalValue: unknown,
   mode: NormalizeMode,
   allowPending: boolean,
   depth: number,
-  context: string,
-  ancestors: Set<object>,
-  trackPaths: boolean,
+  ancestors: AncestorTracker,
+  state: NormalizeState,
 ): Value {
   if (value === undefined) {
-    if (!trackPaths && depth > 0) {
-      throw RETRY_WITH_PATHS;
-    }
+    const context = ancestors.formatPath(depth);
     const contextText = context
       ? ` (present at path ${context} in original object ${stringifyValueForError(originalValue)})`
       : "";
@@ -536,20 +883,21 @@ function normalizeInner(
     );
   }
   if (value === null) {
-    lastNormalizeMeta.size += 1;
+    state.size += 1;
     return null;
   }
   const t = typeof value;
   if (t === "string") {
-    lastNormalizeMeta.size += 2 + utf8ByteLength(value as string);
+    state.size +=
+      2 + (state.measureStrings ? utf8ByteLength(value as string) : 0);
     return value as Value;
   }
   if (t === "number") {
-    lastNormalizeMeta.size += 9;
+    state.size += 9;
     return value as Value;
   }
   if (t === "boolean") {
-    lastNormalizeMeta.size += 1;
+    state.size += 1;
     return value as Value;
   }
   if (t === "bigint") {
@@ -558,17 +906,19 @@ function normalizeInner(
         `BigInt ${value} does not fit into a 64-bit signed integer.`,
       );
     }
-    lastNormalizeMeta.size += 9;
+    state.size += 9;
     return value as Value;
   }
   if (t === "function" || t === "symbol") {
-    if (!trackPaths && depth > 0) {
-      throw RETRY_WITH_PATHS;
-    }
     const ctorName = (value as { constructor?: { name?: string } })?.constructor
       ?.name;
     const typeName = ctorName ? `${ctorName} ` : "";
-    throw unsupportedTypeError(context, typeName, value, originalValue);
+    throw unsupportedTypeError(
+      ancestors.formatPath(depth),
+      typeName,
+      value,
+      originalValue,
+    );
   }
 
   const proto = rawGetPrototypeOf(value) as {
@@ -576,10 +926,8 @@ function normalizeInner(
   } | null;
   if (proto !== rawObjectProto && proto !== null) {
     if (rawIsArray(value)) {
-      if (ancestors.size > 0 && ancestors.has(value)) {
-        if (!trackPaths && depth > 0) {
-          throw RETRY_WITH_PATHS;
-        }
+      if (ancestors.has(value)) {
+        const context = ancestors.formatPath(depth);
         throw new Error(
           `Circular reference detected in Convex value${context ? ` at path ${context}` : ""}.`,
         );
@@ -588,210 +936,382 @@ function normalizeInner(
       const out = new Array<Value>(len);
       let addedAncestor = false;
       let arrSize = 2;
-      for (let i = 0; i < len; i++) {
-        const item = value[i];
-        if (item === null) {
-          out[i] = null;
-          arrSize += 1;
-          continue;
-        }
-        const it = typeof item;
-        if (it === "string") {
-          out[i] = item as Value;
-          arrSize += 2 + utf8ByteLength(item as string);
-          continue;
-        }
-        if (it === "number") {
-          out[i] = item as Value;
-          arrSize += 9;
-          continue;
-        }
-        if (it === "boolean") {
-          out[i] = item as Value;
-          arrSize += 1;
-          continue;
-        }
-        if (it === "bigint") {
-          if (
-            (item as bigint) < MIN_INT64 ||
-            (item as bigint) > MAX_COMMIT_TS
-          ) {
-            throw new Error(
-              `BigInt ${item} does not fit into a 64-bit signed integer.`,
-            );
+      const shouldMeasure = state.measureStrings;
+      try {
+        for (let i = 0; i < len; i++) {
+          const item = value[i];
+          if (item === null) {
+            out[i] = null;
+            arrSize += 1;
+            continue;
           }
-          out[i] = item as Value;
-          arrSize += 9;
-          continue;
+          const it = typeof item;
+          if (it === "string") {
+            out[i] = item as Value;
+            arrSize +=
+              2 + (shouldMeasure ? utf8ByteLength(item as string) : 0);
+            continue;
+          }
+          if (it === "number") {
+            out[i] = item as Value;
+            arrSize += 9;
+            continue;
+          }
+          if (it === "boolean") {
+            out[i] = item as Value;
+            arrSize += 1;
+            continue;
+          }
+          if (it === "bigint") {
+            if (
+              (item as bigint) < MIN_INT64 ||
+              (item as bigint) > MAX_COMMIT_TS
+            ) {
+              throw new Error(
+                `BigInt ${item} does not fit into a 64-bit signed integer.`,
+              );
+            }
+            out[i] = item as Value;
+            arrSize += 9;
+            continue;
+          }
+          if (it === "object" && !addedAncestor) {
+            ancestors.push(value);
+            addedAncestor = true;
+          }
+          ancestors.pathSegments[depth] = i;
+          out[i] = normalizeInner(
+            item,
+            originalValue,
+            mode,
+            allowPending,
+            depth + 1,
+            ancestors,
+            state,
+          );
         }
-        if (it === "object" && !addedAncestor) {
-          ancestors.add(value);
-          addedAncestor = true;
+      } finally {
+        if (addedAncestor) {
+          ancestors.pop(value);
         }
-        out[i] = normalizeInner(
-          item,
-          originalValue,
-          mode,
-          allowPending,
-          depth + 1,
-          trackPaths ? `${context}[${i}]` : "",
-          ancestors,
-          trackPaths,
-        );
       }
-      if (addedAncestor) {
-        ancestors.delete(value);
-      }
-      lastNormalizeMeta.size += arrSize;
+      state.size += arrSize;
       return out;
     }
     if (isArrayBuffer(value)) {
-      lastNormalizeMeta.size += 2 + value.byteLength;
+      state.size += 2 + value.byteLength;
       return value.slice(0);
     }
     if (isCommitTsPlaceholder(value)) {
       if (!allowPending) {
         throw pendingCommitTsError(mode);
       }
-      lastNormalizeMeta.hadPending = true;
-      lastNormalizeMeta.size += 9;
+      state.hadPending = true;
+      state.size += 9;
       return value as Value;
     }
-    if (value instanceof Set) {
-      if (!trackPaths && depth > 0) {
-        throw RETRY_WITH_PATHS;
-      }
-      throw unsupportedTypeError(context, "Set", [...value], originalValue);
+    if (value instanceof RawSet || value instanceof Set) {
+      throw unsupportedTypeError(
+        ancestors.formatPath(depth),
+        "Set",
+        [...value],
+        originalValue,
+      );
     }
-    if (value instanceof Map) {
-      if (!trackPaths && depth > 0) {
-        throw RETRY_WITH_PATHS;
-      }
-      throw unsupportedTypeError(context, "Map", [...value], originalValue);
+    if (value instanceof RawMap || value instanceof Map) {
+      throw unsupportedTypeError(
+        ancestors.formatPath(depth),
+        "Map",
+        [...value],
+        originalValue,
+      );
     }
     if (proto?.constructor?.name !== "Object") {
-      if (!trackPaths && depth > 0) {
-        throw RETRY_WITH_PATHS;
-      }
       const ctorName = (value as { constructor?: { name?: string } })
         .constructor?.name;
       const typeName = ctorName ? `${ctorName} ` : "";
-      throw unsupportedTypeError(context, typeName, value, originalValue);
+      throw unsupportedTypeError(
+        ancestors.formatPath(depth),
+        typeName,
+        value,
+        originalValue,
+      );
     }
   }
 
   const obj = value as Record<string, unknown>;
-  if (ancestors.size > 0 && ancestors.has(obj)) {
-    if (!trackPaths && depth > 0) {
-      throw RETRY_WITH_PATHS;
-    }
+  if (ancestors.has(obj)) {
+    const context = ancestors.formatPath(depth);
     throw new Error(
       `Circular reference detected in Convex value${context ? ` at path ${context}` : ""}.`,
     );
   }
 
   const preserveUndefined = depth === 0 && mode === "patch";
+  const checkOwn =
+    proto !== null &&
+    (proto !== rawObjectProto || hasEnumerableObjectProtoKeys());
 
-  if (
-    (proto === rawObjectProto || proto === null) &&
-    !hasEnumerableObjectProtoKeys() &&
-    rawGetOwnPropertySymbols(obj).length === 0
-  ) {
-    let fastOk = true;
-    let prevKey: string | null = null;
-    let firstKey: string | null = null;
-    let objSize = 2;
-    let nestedFixups: string[] | null = null;
-    let hadSystemKeys = false;
+  let holdsScratch = !scratchBusy;
+  const keysBuf = holdsScratch ? sharedScratchKeys : [];
+  const valsBuf = holdsScratch ? sharedScratchVals : [];
+  if (holdsScratch) {
+    scratchBusy = true;
+  }
 
+  let count = 0;
+  let node: ShapeNode | null = SHAPE_ROOT;
+  let allValidFast = true;
+  let hasNested = false;
+  let objSize = 2;
+  const shouldMeasure = state.measureStrings;
+
+  try {
     for (const k in obj) {
-      if (k === "__proto__") {
-        fastOk = false;
-        break;
-      }
-      if (prevKey !== null && prevKey > k) {
-        fastOk = false;
-        break;
-      }
-      if (!isValidObjectFieldNameFast(k)) {
-        fastOk = false;
-        break;
+      if (checkOwn && !rawHasOwn.call(obj, k)) {
+        continue;
       }
       const v = obj[k];
       if (v === undefined) {
         if (!preserveUndefined) {
-          fastOk = false;
-          break;
+          continue;
         }
-        prevKey = k;
-        if (firstKey === null) firstKey = k;
+        keysBuf[count] = k;
+        valsBuf[count] = undefined;
+        count += 1;
+        allValidFast = false;
+        node = null;
         continue;
       }
-      if (depth === 0 && (k === "_id" || k === "_creationTime")) {
-        hadSystemKeys = true;
+      keysBuf[count] = k;
+      valsBuf[count] = v;
+      count += 1;
+      if (node !== null) {
+        node = node.lastKey === k ? node.lastNode : stepShapeNode(node, k);
       }
-      if (v === null) {
-        objSize += k.length + 2;
-      } else {
-        const vt = typeof v;
-        if (vt === "string") {
-          objSize += k.length + 3 + utf8ByteLength(v as string);
-        } else if (vt === "number") {
-          objSize += k.length + 10;
-        } else if (vt === "boolean") {
+      if (allValidFast) {
+        if (v === null) {
           objSize += k.length + 2;
-        } else if (vt === "bigint") {
-          if ((v as bigint) < MIN_INT64 || (v as bigint) > MAX_COMMIT_TS) {
-            fastOk = false;
-            break;
-          }
-          objSize += k.length + 10;
-        } else if (vt === "object") {
-          objSize += k.length + 1;
-          if (nestedFixups === null) {
-            nestedFixups = [k];
-          } else {
-            nestedFixups.push(k);
-          }
         } else {
-          fastOk = false;
-          break;
+          const vt = typeof v;
+          if (vt === "string") {
+            objSize +=
+              k.length +
+              3 +
+              (shouldMeasure ? utf8ByteLength(v as string) : 0);
+          } else if (vt === "number") {
+            objSize += k.length + 10;
+          } else if (vt === "boolean") {
+            objSize += k.length + 2;
+          } else if (vt === "object") {
+            objSize += k.length + 1;
+            hasNested = true;
+          } else if (vt === "bigint") {
+            if (
+              (v as bigint) < MIN_INT64 ||
+              (v as bigint) > MAX_COMMIT_TS
+            ) {
+              allValidFast = false;
+            } else {
+              objSize += k.length + 10;
+            }
+          } else {
+            allValidFast = false;
+          }
         }
       }
-      prevKey = k;
-      if (firstKey === null) firstKey = k;
     }
 
-    if (fastOk) {
-      const out = rawAssign({}, obj) as Record<string, Value | undefined>;
-      if (nestedFixups === null) {
-        lastNormalizeMeta.size += objSize;
+    if (count === 0) {
+      state.size += 2;
+      if (depth === 0) {
+        state.isFlat = true;
+        state.nestedKeys = null;
+        state.allKeysAfterId = true;
+        state.hadSystemKeys = false;
+      }
+      return {};
+    }
+
+    if (allValidFast && node !== null) {
+      const shape = node.shape ?? materializeKeyShape(node, keysBuf, count);
+      if (shape !== null) {
+        const out: Record<string, unknown> = { ...shape.sortedTemplate };
+        for (let i = 0; i < count; i++) {
+          out[keysBuf[i]!] = valsBuf[i];
+          if (holdsScratch) {
+            keysBuf[i] = "";
+            valsBuf[i] = undefined;
+          }
+        }
+        if (holdsScratch) {
+          if (count > 64) {
+            keysBuf.length = 0;
+            valsBuf.length = 0;
+          }
+          holdsScratch = false;
+          scratchBusy = false;
+        }
+        if (!hasNested) {
+          state.size += objSize;
+          if (depth === 0) {
+            state.isFlat = true;
+            state.nestedKeys = null;
+            state.allKeysAfterId = shape.allKeysAfterId;
+            state.hadSystemKeys = shape.hasSystemKeys;
+          }
+          return out as Value;
+        }
+        ancestors.push(obj);
+        let topNestedKeys: string[] | null = null;
+        try {
+          const sortedKeys = shape.sortedKeys;
+          for (let i = 0; i < count; i++) {
+            const k = sortedKeys[i]!;
+            const rawVal = out[k];
+            if (rawVal !== null && typeof rawVal === "object") {
+              ancestors.pathSegments[depth] = k;
+              const normalizedVal = normalizeInner(
+                rawVal,
+                originalValue,
+                mode,
+                allowPending,
+                depth + 1,
+                ancestors,
+                state,
+              );
+              out[k] = normalizedVal;
+              if (
+                depth === 0 &&
+                shouldMeasure &&
+                !isCommitTsPlaceholder(normalizedVal)
+              ) {
+                if (topNestedKeys === null) {
+                  topNestedKeys = [k];
+                } else {
+                  topNestedKeys.push(k);
+                }
+              }
+            }
+          }
+        } finally {
+          ancestors.pop(obj);
+        }
+        state.size += objSize;
         if (depth === 0) {
-          lastNormalizeMeta.isFlat = true;
-          lastNormalizeMeta.nestedKeys = null;
-          lastNormalizeMeta.allKeysAfterId =
-            firstKey === null || firstKey > "_id";
-          lastNormalizeMeta.hadSystemKeys = hadSystemKeys;
+          state.isFlat = topNestedKeys === null;
+          state.nestedKeys = topNestedKeys;
+          state.allKeysAfterId = shape.allKeysAfterId;
+          state.hadSystemKeys = shape.hasSystemKeys;
         }
         return out as Value;
       }
+    }
 
-      ancestors.add(obj);
-      let topNestedKeys: string[] | null = null;
-      for (let i = 0; i < nestedFixups.length; i++) {
-        const k = nestedFixups[i]!;
+    const localKeys = new Array<string>(count);
+    const localVals = new Array<unknown>(count);
+    for (let i = 0; i < count; i++) {
+      localKeys[i] = keysBuf[i]!;
+      localVals[i] = valsBuf[i];
+      if (holdsScratch) {
+        keysBuf[i] = "";
+        valsBuf[i] = undefined;
+      }
+    }
+    if (holdsScratch) {
+      if (count > 64) {
+        keysBuf.length = 0;
+        valsBuf.length = 0;
+      }
+      holdsScratch = false;
+      scratchBusy = false;
+    }
+
+    sortKeyValPairs(localKeys, localVals, count);
+
+    let addedAncestor = false;
+    const out: Record<string, Value | undefined> = {};
+    let fallbackSize = 2;
+    let topNestedKeys: string[] | null = null;
+    let allKeysAfterId = true;
+    let hadSystemKeys = false;
+
+    try {
+      for (let i = 0; i < count; i++) {
+        const k = localKeys[i]!;
+        const v = localVals[i];
+        if (v === undefined) {
+          if (preserveUndefined) {
+            validateObjectFieldName(k);
+            setOwnProp(out, k, undefined);
+            if (depth === 0 && allKeysAfterId && k <= "_id") {
+              allKeysAfterId = false;
+            }
+          }
+          continue;
+        }
+        validateObjectFieldName(k);
+        if (depth === 0) {
+          if (allKeysAfterId && k <= "_id") {
+            allKeysAfterId = false;
+          }
+          if (k === "_id" || k === "_creationTime") {
+            hadSystemKeys = true;
+          }
+        }
+        if (v === null) {
+          setOwnProp(out, k, null);
+          fallbackSize += k.length + 2;
+          continue;
+        }
+        const vt = typeof v;
+        if (vt === "string") {
+          setOwnProp(out, k, v as Value);
+          fallbackSize +=
+            k.length + 3 + (shouldMeasure ? utf8ByteLength(v as string) : 0);
+          continue;
+        }
+        if (vt === "number") {
+          setOwnProp(out, k, v as Value);
+          fallbackSize += k.length + 10;
+          continue;
+        }
+        if (vt === "boolean") {
+          setOwnProp(out, k, v as Value);
+          fallbackSize += k.length + 2;
+          continue;
+        }
+        if (vt === "bigint") {
+          if ((v as bigint) < MIN_INT64 || (v as bigint) > MAX_COMMIT_TS) {
+            throw new Error(
+              `BigInt ${v} does not fit into a 64-bit signed integer.`,
+            );
+          }
+          setOwnProp(out, k, v as Value);
+          fallbackSize += k.length + 10;
+          continue;
+        }
+        if (vt === "object" && !addedAncestor) {
+          ancestors.push(obj);
+          addedAncestor = true;
+        }
+        fallbackSize += k.length + 1;
+        ancestors.pathSegments[depth] = k;
         const normalizedVal = normalizeInner(
-          obj[k],
+          v,
           originalValue,
           mode,
           allowPending,
           depth + 1,
-          trackPaths ? `${context}.${k}` : "",
           ancestors,
-          trackPaths,
+          state,
         );
-        out[k] = normalizedVal;
-        if (depth === 0 && !isCommitTsPlaceholder(normalizedVal)) {
+        setOwnProp(out, k, normalizedVal);
+        if (
+          depth === 0 &&
+          shouldMeasure &&
+          !isCommitTsPlaceholder(normalizedVal)
+        ) {
           if (topNestedKeys === null) {
             topNestedKeys = [k];
           } else {
@@ -799,180 +1319,248 @@ function normalizeInner(
           }
         }
       }
-      ancestors.delete(obj);
-      lastNormalizeMeta.size += objSize;
-      if (depth === 0) {
-        lastNormalizeMeta.isFlat = topNestedKeys === null;
-        lastNormalizeMeta.nestedKeys = topNestedKeys;
-        lastNormalizeMeta.allKeysAfterId =
-          firstKey === null || firstKey > "_id";
-        lastNormalizeMeta.hadSystemKeys = hadSystemKeys;
+    } finally {
+      if (addedAncestor) {
+        ancestors.pop(obj);
       }
-      return out as Value;
     }
-  }
 
-  const keys = rawKeys(obj);
-  const keyLen = keys.length;
-  sortKeys(keys);
-
-  let addedAncestor = false;
-  const out: Record<string, Value | undefined> = {};
-  let objSize = 2;
-  let topNestedKeys: string[] | null = null;
-  let allKeysAfterId = true;
-  let hadSystemKeys = false;
-
-  for (let i = 0; i < keyLen; i++) {
-    const k = keys[i]!;
-    const v = obj[k];
-    if (v === undefined) {
-      if (preserveUndefined) {
-        validateObjectFieldName(k);
-        setOwnProp(out, k, undefined);
-        if (depth === 0 && allKeysAfterId && k <= "_id") {
-          allKeysAfterId = false;
+    state.size += fallbackSize;
+    if (depth === 0) {
+      state.isFlat = topNestedKeys === null;
+      state.nestedKeys = topNestedKeys;
+      state.allKeysAfterId = allKeysAfterId;
+      state.hadSystemKeys = hadSystemKeys;
+    }
+    return out as Value;
+  } finally {
+    if (holdsScratch) {
+      if (count > 64) {
+        keysBuf.length = 0;
+        valsBuf.length = 0;
+      } else {
+        for (let i = 0; i < count; i++) {
+          keysBuf[i] = "";
+          valsBuf[i] = undefined;
         }
       }
-      continue;
-    }
-    validateObjectFieldName(k);
-    if (depth === 0) {
-      if (allKeysAfterId && k <= "_id") {
-        allKeysAfterId = false;
-      }
-      if (k === "_id" || k === "_creationTime") {
-        hadSystemKeys = true;
-      }
-    }
-    if (v === null) {
-      setOwnProp(out, k, null);
-      objSize += k.length + 2;
-      continue;
-    }
-    const vt = typeof v;
-    if (vt === "string") {
-      setOwnProp(out, k, v as Value);
-      objSize += k.length + 3 + utf8ByteLength(v as string);
-      continue;
-    }
-    if (vt === "number") {
-      setOwnProp(out, k, v as Value);
-      objSize += k.length + 10;
-      continue;
-    }
-    if (vt === "boolean") {
-      setOwnProp(out, k, v as Value);
-      objSize += k.length + 2;
-      continue;
-    }
-    if (vt === "bigint") {
-      if ((v as bigint) < MIN_INT64 || (v as bigint) > MAX_COMMIT_TS) {
-        throw new Error(
-          `BigInt ${v} does not fit into a 64-bit signed integer.`,
-        );
-      }
-      setOwnProp(out, k, v as Value);
-      objSize += k.length + 10;
-      continue;
-    }
-    if (vt === "object" && !addedAncestor) {
-      ancestors.add(obj);
-      addedAncestor = true;
-    }
-    objSize += k.length + 1;
-    const normalizedVal = normalizeInner(
-      v,
-      originalValue,
-      mode,
-      allowPending,
-      depth + 1,
-      trackPaths ? `${context}.${k}` : "",
-      ancestors,
-      trackPaths,
-    );
-    setOwnProp(out, k, normalizedVal);
-    if (depth === 0 && !isCommitTsPlaceholder(normalizedVal)) {
-      if (topNestedKeys === null) {
-        topNestedKeys = [k];
-      } else {
-        topNestedKeys.push(k);
-      }
+      scratchBusy = false;
     }
   }
-  if (addedAncestor) {
-    ancestors.delete(obj);
-  }
-  lastNormalizeMeta.size += objSize;
-  if (depth === 0) {
-    lastNormalizeMeta.isFlat = topNestedKeys === null;
-    lastNormalizeMeta.nestedKeys = topNestedKeys;
-    lastNormalizeMeta.allKeysAfterId = allKeysAfterId;
-    lastNormalizeMeta.hadSystemKeys = hadSystemKeys;
-  }
-  return out as Value;
 }
 
 export function normalizeAndCloneConvexValue(
   value: unknown,
   mode: NormalizeMode,
+  rootAlias?: object,
 ): Value {
-  lastNormalizeMeta.hadPending = false;
-  lastNormalizeMeta.size = 0;
-  lastNormalizeMeta.isFlat = true;
-  lastNormalizeMeta.nestedKeys = null;
-  lastNormalizeMeta.allKeysAfterId = true;
-  lastNormalizeMeta.hadSystemKeys = false;
-
   if (
     value === undefined &&
     (mode === "return" || mode === "nestedReturn" || mode === "convexError")
   ) {
+    lastNormalizeMeta.hadPending = false;
     lastNormalizeMeta.size = 1;
+    lastNormalizeMeta.isFlat = true;
+    lastNormalizeMeta.nestedKeys = null;
+    lastNormalizeMeta.allKeysAfterId = true;
+    lastNormalizeMeta.hadSystemKeys = false;
     return null;
   }
+  if (value === null) {
+    lastNormalizeMeta.hadPending = false;
+    lastNormalizeMeta.size = 1;
+    lastNormalizeMeta.isFlat = true;
+    lastNormalizeMeta.nestedKeys = null;
+    lastNormalizeMeta.allKeysAfterId = true;
+    lastNormalizeMeta.hadSystemKeys = false;
+    return null;
+  }
+  const shouldMeasure = mode === "insert" || mode === "replace";
+  const t = typeof value;
+  if (t === "string") {
+    lastNormalizeMeta.hadPending = false;
+    lastNormalizeMeta.size =
+      2 + (shouldMeasure ? utf8ByteLength(value as string) : 0);
+    lastNormalizeMeta.isFlat = true;
+    lastNormalizeMeta.nestedKeys = null;
+    lastNormalizeMeta.allKeysAfterId = true;
+    lastNormalizeMeta.hadSystemKeys = false;
+    return value as Value;
+  }
+  if (t === "number") {
+    lastNormalizeMeta.hadPending = false;
+    lastNormalizeMeta.size = 9;
+    lastNormalizeMeta.isFlat = true;
+    lastNormalizeMeta.nestedKeys = null;
+    lastNormalizeMeta.allKeysAfterId = true;
+    lastNormalizeMeta.hadSystemKeys = false;
+    return value as Value;
+  }
+  if (t === "boolean") {
+    lastNormalizeMeta.hadPending = false;
+    lastNormalizeMeta.size = 1;
+    lastNormalizeMeta.isFlat = true;
+    lastNormalizeMeta.nestedKeys = null;
+    lastNormalizeMeta.allKeysAfterId = true;
+    lastNormalizeMeta.hadSystemKeys = false;
+    return value as Value;
+  }
+
   const allowPending = allowsPendingCommitTs(mode);
+  const useSharedState = !normalizeStateInUse;
+  const state: NormalizeState = useSharedState
+    ? sharedNormalizeState
+    : {
+        hadPending: false,
+        size: 0,
+        isFlat: true,
+        nestedKeys: null,
+        allKeysAfterId: true,
+        hadSystemKeys: false,
+        measureStrings: shouldMeasure,
+      };
+  if (useSharedState) {
+    normalizeStateInUse = true;
+    state.hadPending = false;
+    state.size = 0;
+    state.isFlat = true;
+    state.nestedKeys = null;
+    state.allKeysAfterId = true;
+    state.hadSystemKeys = false;
+    state.measureStrings = shouldMeasure;
+  }
+
   const useShared = !ancestorsInUse;
-  const ancestors = useShared ? sharedAncestors : new Set<object>();
+  const ancestors = useShared ? sharedAncestors : new AncestorTracker();
   if (useShared) {
     ancestorsInUse = true;
   }
+  const hasRootAlias = rootAlias !== undefined && rootAlias !== value;
+  if (hasRootAlias) {
+    ancestors.push(rootAlias);
+  }
   try {
-    return normalizeInner(
+    const result = normalizeInner(
       value,
       value,
       mode,
       allowPending,
       0,
-      "",
       ancestors,
-      false,
+      state,
     );
-  } catch (err) {
-    if (err === RETRY_WITH_PATHS) {
-      if (ancestors.size > 0) {
-        ancestors.clear();
-      }
-      normalizeInner(
-        value,
-        value,
-        mode,
-        allowPending,
-        0,
-        "",
-        ancestors,
-        true,
-      );
-    }
-    throw err;
+    publishNormalizeMeta(state);
+    return result;
   } finally {
     if (useShared) {
-      if (ancestors.size > 0) {
+      if (ancestors.length > 0 || ancestors.pathSegments.length > 0) {
         ancestors.clear();
       }
       ancestorsInUse = false;
+    } else if (hasRootAlias) {
+      ancestors.pop(rootAlias);
+    }
+    if (useSharedState) {
+      state.nestedKeys = null;
+      normalizeStateInUse = false;
     }
   }
+}
+
+export function normalizeNestedFieldValue(
+  value: unknown,
+  parentKey: string,
+  originalParent: unknown,
+  parentObj: object,
+  mode: NormalizeMode,
+): Value {
+  const allowPending = allowsPendingCommitTs(mode);
+  const shouldMeasure =
+    mode === "insert" || mode === "replace" || mode === "patch";
+  const useSharedState = !normalizeStateInUse;
+  const state: NormalizeState = useSharedState
+    ? sharedNormalizeState
+    : {
+        hadPending: false,
+        size: 0,
+        isFlat: true,
+        nestedKeys: null,
+        allKeysAfterId: true,
+        hadSystemKeys: false,
+        measureStrings: shouldMeasure,
+      };
+  if (useSharedState) {
+    normalizeStateInUse = true;
+    state.hadPending = false;
+    state.size = 0;
+    state.isFlat = true;
+    state.nestedKeys = null;
+    state.allKeysAfterId = true;
+    state.hadSystemKeys = false;
+    state.measureStrings = shouldMeasure;
+  }
+
+  const useShared = !ancestorsInUse;
+  const ancestors = useShared ? sharedAncestors : new AncestorTracker();
+  if (useShared) {
+    ancestorsInUse = true;
+  }
+  ancestors.push(parentObj);
+  ancestors.pathSegments[0] = parentKey;
+  try {
+    const result = normalizeInner(
+      value,
+      originalParent,
+      mode,
+      allowPending,
+      1,
+      ancestors,
+      state,
+    );
+    publishNormalizeMeta(state);
+    return result;
+  } finally {
+    if (useShared) {
+      if (ancestors.length > 0 || ancestors.pathSegments.length > 0) {
+        ancestors.clear();
+      }
+      ancestorsInUse = false;
+    } else {
+      ancestors.pop(parentObj);
+    }
+    if (useSharedState) {
+      state.nestedKeys = null;
+      normalizeStateInUse = false;
+    }
+  }
+}
+
+export function normalizeValueWithFlags(
+  value: unknown,
+  mode: NormalizeMode,
+): { value: Value; hadPending: boolean } {
+  const normalized = normalizeAndCloneConvexValue(value, mode);
+  return { value: normalized, hadPending: lastNormalizeMeta.hadPending };
+}
+
+function cloneNested(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  const proto = rawGetPrototypeOf(value);
+  if (proto === rawObjectProto && !hasEnumerableObjectProtoKeys()) {
+    const out: Record<string, unknown> = {
+      ...(value as Record<string, unknown>),
+    };
+    for (const k in out) {
+      const v = out[k];
+      if (v !== null && typeof v === "object") {
+        setOwnProp(out, k, cloneNested(v));
+      }
+    }
+    return out;
+  }
+  return cloneConvexValue(value);
 }
 
 function cloneConvexValue<T>(value: T): T {
@@ -1000,7 +1588,7 @@ function cloneConvexValue<T>(value: T): T {
           setOwnProp(
             out,
             k,
-            v !== null && typeof v === "object" ? cloneConvexValue(v) : v,
+            v !== null && typeof v === "object" ? cloneNested(v) : v,
           );
         }
       }
@@ -1011,7 +1599,7 @@ function cloneConvexValue<T>(value: T): T {
       const out = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const v = value[i];
-        out[i] = v !== null && typeof v === "object" ? cloneConvexValue(v) : v;
+        out[i] = v !== null && typeof v === "object" ? cloneNested(v) : v;
       }
       return out as unknown as T;
     }
@@ -1026,19 +1614,58 @@ function cloneConvexValue<T>(value: T): T {
 }
 
 export function cloneDocEntry(entry: DocEntry): StoredDocument {
-  if (rawHasOwn.call(entry.doc, "__proto__")) {
-    return cloneConvexValue(entry.doc);
-  }
-  if (entry.isFlat) {
-    return rawAssign({}, entry.doc) as StoredDocument;
-  }
-  const copy = rawAssign({}, entry.doc) as Record<string, unknown>;
-  const nestedKeys = entry.nestedKeys!;
-  for (let i = 0; i < nestedKeys.length; i++) {
-    const k = nestedKeys[i]!;
-    copy[k] = cloneConvexValue(copy[k]);
+  const copy: Record<string, unknown> = { ...entry.doc };
+  const nestedKeys = entry.nestedKeys;
+  if (nestedKeys !== null) {
+    for (let i = 0; i < nestedKeys.length; i++) {
+      const k = nestedKeys[i]!;
+      setOwnProp(copy, k, cloneNested(copy[k]));
+    }
   }
   return copy as StoredDocument;
+}
+
+const MAX_INTERNED_NESTED_KEYS = 4096;
+const MAX_INTERNED_KEY_COUNT = 16;
+const MAX_INTERNED_KEY_CHARS = 256;
+const internedNestedKeysMap = new RawMap<string, readonly string[]>();
+
+export function internNestedKeys(
+  keys: readonly string[] | null,
+): readonly string[] | null {
+  if (keys === null || keys.length === 0) {
+    return null;
+  }
+  const len = keys.length;
+  if (len > MAX_INTERNED_KEY_COUNT) {
+    return keys.slice();
+  }
+  let totalChars = 0;
+  for (let i = 0; i < len; i++) {
+    totalChars += keys[i]!.length;
+    if (totalChars > MAX_INTERNED_KEY_CHARS) {
+      return keys.slice();
+    }
+  }
+  const cacheKey = len === 1 ? keys[0]! : stringifyJson(keys);
+  const existing = internedNestedKeysMap.get(cacheKey);
+  if (existing !== undefined && existing.length === len) {
+    let match = true;
+    for (let i = 0; i < len; i++) {
+      if (existing[i] !== keys[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return existing;
+    }
+  }
+  const copy = keys.slice();
+  if (internedNestedKeysMap.size < MAX_INTERNED_NESTED_KEYS) {
+    internedNestedKeysMap.set(cacheKey, copy);
+  }
+  return copy;
 }
 
 export function buildDocEntry(
@@ -1061,8 +1688,7 @@ export function buildDocEntry(
   return {
     doc,
     size: knownSize !== undefined ? knownSize : computeConvexValueSize(doc),
-    isFlat: nestedKeys === null,
-    nestedKeys,
+    nestedKeys: internNestedKeys(nestedKeys),
   };
 }
 
@@ -1077,13 +1703,34 @@ export function substituteCommitTsEntry(
   return {
     doc: nextDoc,
     size: entry.size,
-    isFlat: entry.isFlat,
     nestedKeys: entry.nestedKeys,
   };
 }
 
+const initialGlobalBuffer = (
+  globalThis as { Buffer?: { byteLength?: unknown } }
+).Buffer;
+
+const nativeBufferByteLength:
+  | ((str: string, encoding: string) => number)
+  | null =
+  initialGlobalBuffer !== undefined &&
+  typeof initialGlobalBuffer.byteLength === "function"
+    ? (initialGlobalBuffer.byteLength.bind(initialGlobalBuffer) as (
+        str: string,
+        encoding: string,
+      ) => number)
+    : null;
+
 export function utf8ByteLength(str: string): number {
   const len = str.length;
+  if (
+    len > 48 &&
+    nativeBufferByteLength !== null &&
+    (globalThis as { Buffer?: unknown }).Buffer === initialGlobalBuffer
+  ) {
+    return nativeBufferByteLength(str, "utf8");
+  }
   let bytes = len;
   for (let i = 0; i < len; i++) {
     const code = str.charCodeAt(i);
@@ -1220,7 +1867,7 @@ export function resolvePendingValues(value: unknown): unknown {
   return substituteCommitTs(value, MAX_COMMIT_TS);
 }
 
-const fieldPathCache = new Map<string, readonly string[]>();
+const fieldPathCache = new RawMap<string, readonly string[]>();
 
 export function evaluateFieldPath(
   fieldPath: string,
@@ -1260,9 +1907,66 @@ export function evaluateFieldPath(
   return resolvePendingValues(result) as Value;
 }
 
+const TYPICAL_CONVEX_ID_LENGTH = 32;
+const FIRST_DOC_NUMBER = 10000;
+const MAX_POOLED_IDS_PER_TABLE = 1024;
+const MAX_POOLED_IDS_GLOBAL = 16384;
+
+const pooledIdsByTable = new RawMap<string, string[]>();
+const validIdToTable = new RawMap<string, string>();
+let totalPooledIds = 0;
+
+function isDigitStart(tableName: string): boolean {
+  if (tableName.length === 0) {
+    return false;
+  }
+  const c = tableName.charCodeAt(0);
+  return c >= 48 && c <= 57;
+}
+
+function buildDocumentIdString(tableName: string, docNumber: number): string {
+  const padLen = RawMath.max(0, TYPICAL_CONVEX_ID_LENGTH - tableName.length);
+  return docNumber.toString().padStart(padLen, "0") + tableName;
+}
+
+export function internDocumentId(tableName: string, docNumber: number): string {
+  const slot = docNumber - FIRST_DOC_NUMBER;
+  if (slot < 0 || slot >= MAX_POOLED_IDS_PER_TABLE) {
+    return buildDocumentIdString(tableName, docNumber);
+  }
+  let ids = pooledIdsByTable.get(tableName);
+  if (ids !== undefined) {
+    if (slot < ids.length) {
+      return ids[slot]!;
+    }
+    if (slot > ids.length || totalPooledIds >= MAX_POOLED_IDS_GLOBAL) {
+      return buildDocumentIdString(tableName, docNumber);
+    }
+  } else {
+    if (slot !== 0 || totalPooledIds >= MAX_POOLED_IDS_GLOBAL) {
+      return buildDocumentIdString(tableName, docNumber);
+    }
+    ids = [];
+    pooledIdsByTable.set(tableName, ids);
+  }
+  const flat = parseJson(
+    stringifyJson(buildDocumentIdString(tableName, docNumber)),
+  ) as string;
+  ids.push(flat);
+  totalPooledIds += 1;
+  if (tableName.length > 0 && !isDigitStart(tableName)) {
+    validIdToTable.set(flat, tableName);
+  }
+  return flat;
+}
+
 export function tableNameFromId(id: string): string | null {
   if (typeof id !== "string" || id.length === 0) {
     return null;
+  }
+  const cached = validIdToTable.get(id);
+  if (cached !== undefined) {
+    return cached;
   }
   let i = 0;
   while (i < id.length) {
@@ -1281,6 +1985,10 @@ export function tableNameFromId(id: string): string | null {
 export function isIdForTable(id: string, expectedTable: string): boolean {
   if (typeof id !== "string" || typeof expectedTable !== "string") {
     return false;
+  }
+  const cached = validIdToTable.get(id);
+  if (cached !== undefined) {
+    return cached === expectedTable;
   }
   const tableLen = expectedTable.length;
   const idLen = id.length;
@@ -1373,7 +2081,7 @@ export function decodeWireValue(value: unknown): Value | undefined {
 
 export function safeStringifyConvexValue(value: unknown): string {
   try {
-    return JSON.stringify(convexToJson(value as Value));
+    return stringifyJson(convexToJson(value as Value));
   } catch {
     return stringifyValueForError(value);
   }

@@ -1,4 +1,4 @@
-import { rawIsArray } from "./intrinsics.js";
+import { RawMath, rawHasOwn, rawIsArray } from "./intrinsics.js";
 import type {
   IndexRangeBound,
   QuerySourceSpec,
@@ -12,10 +12,12 @@ import {
   compareValues,
   decodeWireValue,
   evaluateFieldPath,
+  resolvePendingValues,
   type IndexKeyElement,
 } from "./values.js";
 
 const MAX_SEARCH_CANDIDATE_REVISIONS = 1024;
+const WHITESPACE_SPLIT_RE = /\s+/;
 
 export function checkSearchCandidateLimit(
   source: QuerySourceSpec,
@@ -86,70 +88,118 @@ function evalArithmetic(
   }
 }
 
-export function evaluateFilter(
-  doc: StoredDocument,
-  filter: Record<string, unknown>,
-): unknown {
+function compileFieldGetter(path: string): (doc: StoredDocument) => unknown {
+  if (!path.includes(".")) {
+    return (doc) => {
+      if (!rawHasOwn.call(doc, path)) {
+        return undefined;
+      }
+      const v = doc[path];
+      return v !== null && typeof v === "object" ? resolvePendingValues(v) : v;
+    };
+  }
+  return (doc) => evaluateFieldPath(path, doc);
+}
+
+export type FilterEvaluator = (doc: StoredDocument) => unknown;
+
+export function compileFilter(filter: Record<string, unknown>): FilterEvaluator {
   if (filter === null || typeof filter !== "object") {
-    return filter;
+    return () => filter;
   }
 
   for (let i = 0; i < COMPARISON_OPS.length; i++) {
     const [key, test] = COMPARISON_OPS[i]!;
-    const pair = filter[key];
+    const pair = filter[key] as Record<string, unknown>[] | undefined;
     if (pair !== undefined) {
-      const [a, b] = pair as [Record<string, unknown>, Record<string, unknown>];
-      return test(
-        compareValues(
-          evaluateFilter(doc, a) as IndexKeyElement,
-          evaluateFilter(doc, b) as IndexKeyElement,
-        ),
-      );
+      const left = compileFilter(pair[0]!);
+      const right = compileFilter(pair[1]!);
+      return (doc) =>
+        test(
+          compareValues(
+            left(doc) as IndexKeyElement,
+            right(doc) as IndexKeyElement,
+          ),
+        );
     }
   }
 
   if (filter.$and !== undefined) {
-    const children = filter.$and as Record<string, unknown>[];
-    for (let i = 0; i < children.length; i++) {
-      if (!evaluateFilter(doc, children[i]!)) {
-        return false;
+    const children = (filter.$and as Record<string, unknown>[]).map(
+      compileFilter,
+    );
+    const len = children.length;
+    return (doc) => {
+      for (let i = 0; i < len; i++) {
+        if (!children[i]!(doc)) {
+          return false;
+        }
       }
-    }
-    return true;
+      return true;
+    };
   }
+
   if (filter.$or !== undefined) {
-    const children = filter.$or as Record<string, unknown>[];
-    for (let i = 0; i < children.length; i++) {
-      if (evaluateFilter(doc, children[i]!)) {
-        return true;
+    const children = (filter.$or as Record<string, unknown>[]).map(
+      compileFilter,
+    );
+    const len = children.length;
+    return (doc) => {
+      for (let i = 0; i < len; i++) {
+        if (children[i]!(doc)) {
+          return true;
+        }
       }
-    }
-    return false;
+      return false;
+    };
   }
+
   if (filter.$not !== undefined) {
-    return !evaluateFilter(doc, filter.$not as Record<string, unknown>);
+    const inner = compileFilter(filter.$not as Record<string, unknown>);
+    return (doc) => !inner(doc);
   }
+
   if (filter.$neg !== undefined) {
-    const val = evaluateFilter(doc, filter.$neg as Record<string, unknown>);
-    return typeof val === "bigint" ? -val : -(val as number);
+    const inner = compileFilter(filter.$neg as Record<string, unknown>);
+    return (doc) => {
+      const val = inner(doc);
+      return typeof val === "bigint" ? -val : -(val as number);
+    };
   }
 
   for (let i = 0; i < ARITHMETIC_OPS.length; i++) {
     const [key, op] = ARITHMETIC_OPS[i]!;
-    const pair = filter[key];
+    const pair = filter[key] as Record<string, unknown>[] | undefined;
     if (pair !== undefined) {
-      const [a, b] = pair as [Record<string, unknown>, Record<string, unknown>];
-      return evalArithmetic(op, evaluateFilter(doc, a), evaluateFilter(doc, b));
+      const left = compileFilter(pair[0]!);
+      const right = compileFilter(pair[1]!);
+      return (doc) => evalArithmetic(op, left(doc), right(doc));
     }
   }
 
   if (filter.$field !== undefined) {
-    return evaluateFieldPath(filter.$field as string, doc);
+    return compileFieldGetter(filter.$field as string);
   }
+
   if (filter.$literal !== undefined) {
-    return decodeWireValue(filter.$literal);
+    const raw = filter.$literal;
+    if (raw === null || typeof raw !== "object") {
+      return () => raw;
+    }
+    let decoded: unknown;
+    let ready = false;
+    return () => {
+      if (!ready) {
+        decoded = decodeWireValue(raw);
+        ready = true;
+      }
+      return decoded;
+    };
   }
-  throw new Error(`not implemented: ${JSON.stringify(filter)}`);
+
+  return () => {
+    throw new Error(`not implemented: ${JSON.stringify(filter)}`);
+  };
 }
 
 function printIndexOperator(filter: IndexRangeBound): string {
@@ -276,33 +326,51 @@ export function validateSearchIndex(
   };
 }
 
-export function evaluateSearchFilter(
-  doc: StoredDocument,
-  filter: SearchFilterExpr,
-): boolean {
-  const result = evaluateFieldPath(filter.fieldPath, doc);
-  switch (filter.type) {
-    case "Eq":
-      return compareValues(result, decodeWireValue(filter.value)) === 0;
-    case "Search": {
-      if (typeof result !== "string") {
-        return false;
-      }
-      const queryTerms = filter.value
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((term) => term.length > 0);
-      if (queryTerms.length === 0) {
-        return false;
-      }
-      const documentWords = result
-        .split(/\s+/)
-        .map((word) => word.toLowerCase());
-      return queryTerms.some((queryTerm) =>
-        documentWords.some((word) => word.startsWith(queryTerm)),
-      );
+function parseSearchTerms(query: string): string[] {
+  const parts = query.split(WHITESPACE_SPLIT_RE);
+  const terms: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part.length > 0) {
+      terms.push(part.toLowerCase());
     }
   }
+  return terms;
+}
+
+export function compileSearchFilter(
+  filter: SearchFilterExpr,
+): (doc: StoredDocument) => boolean {
+  const readField = compileFieldGetter(filter.fieldPath);
+  if (filter.type === "Eq") {
+    const expected = decodeWireValue(filter.value);
+    return (doc) =>
+      compareValues(readField(doc) as IndexKeyElement, expected) === 0;
+  }
+  const terms = parseSearchTerms(filter.value);
+  if (terms.length === 0) {
+    return () => false;
+  }
+  return (doc) => {
+    const text = readField(doc);
+    if (typeof text !== "string") {
+      return false;
+    }
+    const words = text.split(WHITESPACE_SPLIT_RE);
+    for (let w = 0; w < words.length; w++) {
+      const rawWord = words[w]!;
+      if (rawWord.length === 0) {
+        continue;
+      }
+      const word = rawWord.toLowerCase();
+      for (let i = 0; i < terms.length; i++) {
+        if (word.startsWith(terms[i]!)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 }
 
 type VectorSearchExpressionInput =
@@ -343,14 +411,14 @@ function cosineSimilarityFloat32(
     if (typeof raw !== "number" || !Number.isFinite(raw)) {
       return Number.NaN;
     }
-    const b = Math.fround(raw);
+    const b = RawMath.fround(raw);
     dot += queryVec[i]! * b;
     docNormSq += b * b;
   }
   if (docNormSq === 0) {
     return 0;
   }
-  return dot / (queryNorm * Math.sqrt(docNormSq));
+  return dot / (queryNorm * RawMath.sqrt(docNormSq));
 }
 
 export function evaluateVectorSearch(
@@ -386,11 +454,11 @@ export function evaluateVectorSearch(
         `Invalid vector value at index ${i}: expected a finite number, got ${String(v)}.`,
       );
     }
-    const f = Math.fround(v);
+    const f = RawMath.fround(v);
     queryVec[i] = f;
     queryNormSq += f * f;
   }
-  const queryNorm = Math.sqrt(queryNormSq);
+  const queryNorm = RawMath.sqrt(queryNormSq);
 
   const filterList: ReadonlyArray<VectorFilterExpr> =
     expressions === null || expressions === undefined

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
+  anyApi,
   defineSchema,
   defineTable,
   httpActionGeneric,
@@ -7,6 +8,8 @@ import {
   internalActionGeneric,
   internalMutationGeneric,
   internalQueryGeneric,
+  mutationGeneric,
+  queryGeneric,
 } from "convex/server";
 import {
   getDocumentSize as convexGetDocumentSize,
@@ -2756,6 +2759,716 @@ describe("TransactionLayer ownership, isolation, storage, reentrancy, auth, and 
         await t.query((ctx) => ctx.db.query("items").collect()),
       ).toEqual([]);
     } finally {
+      t.dispose();
+    }
+  });
+});
+
+describe("global proxy robustness, late index mutation, race args isolation, dynamic module swap, and outliving work", () => {
+  test("deleting and reassigning globalThis.fetch and globalThis.setTimeout works cleanly inside and outside tests", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+
+    const g = globalThis as Record<string, unknown>;
+    const origFetchDesc = Object.getOwnPropertyDescriptor(g, "fetch");
+    const origSetTimeoutDesc = Object.getOwnPropertyDescriptor(g, "setTimeout");
+    const origFetch = globalThis.fetch;
+    const origSetTimeout = globalThis.setTimeout;
+
+    try {
+      await t.query(async () => "warm-proxies");
+
+      const canDeleteFetch = origFetchDesc?.configurable !== false;
+      const canDeleteSetTimeout = origSetTimeoutDesc?.configurable !== false;
+
+      if (canDeleteFetch) {
+        delete g.fetch;
+        expect("fetch" in g).toBe(false);
+        const customFetch = (async () =>
+          new Response("reassigned-fetch")) as unknown as typeof fetch;
+        g.fetch = customFetch;
+        expect(globalThis.fetch).toBe(customFetch);
+
+        const actionBody = await t.action(async () => {
+          const res = await fetch("https://example.invalid");
+          return await res.text();
+        });
+        expect(actionBody).toBe("reassigned-fetch");
+
+        await expect(
+          t.query(async () => {
+            await fetch("https://example.invalid");
+          }),
+        ).rejects.toThrow(/fetch.*not supported/i);
+      }
+
+      if (canDeleteSetTimeout) {
+        delete g.setTimeout;
+        expect("setTimeout" in g).toBe(false);
+        let customCalled = false;
+        const customSetTimeout = ((
+          fn: (...args: unknown[]) => void,
+          delay?: number,
+          ...rest: unknown[]
+        ) => {
+          customCalled = true;
+          return origSetTimeout(fn, delay, ...rest);
+        }) as unknown as typeof setTimeout;
+        g.setTimeout = customSetTimeout;
+        expect(globalThis.setTimeout).toBe(customSetTimeout);
+
+        await t.action(async () => {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+        expect(customCalled).toBe(true);
+
+        await expect(
+          t.query(async () => {
+            setTimeout(() => {}, 0);
+          }),
+        ).rejects.toThrow(/setTimeout.*not supported/i);
+      }
+    } finally {
+      if (origFetchDesc !== undefined && origFetchDesc.configurable) {
+        Object.defineProperty(g, "fetch", origFetchDesc);
+      } else {
+        g.fetch = origFetch;
+      }
+      if (origSetTimeoutDesc !== undefined && origSetTimeoutDesc.configurable) {
+        Object.defineProperty(g, "setTimeout", origSetTimeoutDesc);
+      } else {
+        g.setTimeout = origSetTimeout;
+      }
+      installGlobalProxies();
+      t.dispose();
+    }
+  });
+
+  test("vi.stubGlobal and vi.unstubAllGlobals restore earlier proxy and base reader cleanly", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    const baselineFetch = globalThis.fetch;
+
+    try {
+      await t.query(async () => "init-proxies");
+
+      const stubbedFetch = vi.fn(async () => new Response("from-stub"));
+      vi.stubGlobal("fetch", stubbedFetch);
+
+      const resText = await t.action(async () => {
+        const res = await fetch("https://stub.invalid");
+        return await res.text();
+      });
+      expect(resText).toBe("from-stub");
+      expect(stubbedFetch).toHaveBeenCalledTimes(1);
+
+      await expect(
+        t.query(async () => {
+          await fetch("https://stub.invalid");
+        }),
+      ).rejects.toThrow(/fetch.*not supported/i);
+
+      vi.unstubAllGlobals();
+      expect(globalThis.fetch).toBe(baselineFetch);
+
+      await expect(
+        t.query(async () => {
+          await fetch("https://stub.invalid");
+        }),
+      ).rejects.toThrow(/fetch.*not supported/i);
+    } finally {
+      vi.unstubAllGlobals();
+      t.dispose();
+    }
+  });
+
+  test("writes to patchable globals inside t.profile (runWithProfileSession) remain visible to parent frame and stay isolated outside", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    const originalAtob = globalThis.atob;
+    const customAtob = (input: string) => `custom:${input}`;
+
+    try {
+      const observed = await t.action(async () => {
+        await t.profile(async () => {
+          globalThis.atob = customAtob;
+        });
+        return globalThis.atob("abc");
+      });
+      expect(observed).toBe("custom:abc");
+      expect(globalThis.atob).toBe(originalAtob);
+    } finally {
+      globalThis.atob = originalAtob;
+      t.dispose();
+    }
+  });
+
+  test("late .index() mutation on a schema table is visible to both existing and new convexTest instances", async () => {
+    const table = defineTable({
+      name: v.string(),
+      group: v.string(),
+    });
+    const dynSchema = defineSchema({ items: table });
+
+    const t1 = convexTest(dynSchema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    let t2: ReturnType<typeof convexTest> | null = null;
+
+    try {
+      await t1.run(async (ctx) => {
+        await ctx.db.insert("items", { name: "a1", group: "alpha" });
+        await ctx.db.insert("items", { name: "b1", group: "beta" });
+      });
+
+      table.index("by_group", ["group"]);
+
+      const t1Alpha = await t1.run(async (ctx) => {
+        await ctx.db.insert("items", { name: "a2", group: "alpha" });
+        return await ctx.db
+          .query("items")
+          .withIndex("by_group" as any, (q: any) => q.eq("group", "alpha"))
+          .collect();
+      });
+      expect(t1Alpha.map((r) => r.name)).toEqual(["a1", "a2"]);
+
+      t2 = convexTest(dynSchema, {
+        "./convex/_generated/api.js": async () => ({}),
+      });
+      await t2.run(async (ctx) => {
+        await ctx.db.insert("items", { name: "g1", group: "gamma" });
+        await ctx.db.insert("items", { name: "d1", group: "delta" });
+      });
+      const t2Gamma = await t2.query(async (ctx) => {
+        return await ctx.db
+          .query("items")
+          .withIndex("by_group" as any, (q: any) => q.eq("group", "gamma"))
+          .collect();
+      });
+      expect(t2Gamma.map((r) => r.name)).toEqual(["g1"]);
+    } finally {
+      t1.dispose();
+      t2?.dispose();
+    }
+  });
+
+  test("t.race() snapshots args eagerly so synchronous caller mutation cannot alter captured args", async () => {
+    const schema = defineSchema({
+      logs: defineTable({
+        count: v.number(),
+        tag: v.string(),
+      }),
+    });
+    const mod = {
+      record: mutationGeneric({
+        args: {
+          count: v.number(),
+          nested: v.object({ tag: v.string() }),
+        },
+        handler: async (ctx, { count, nested }) => {
+          return await ctx.db.insert("logs", { count, tag: nested.tag });
+        },
+      }),
+    };
+    const api = anyApi as any;
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/logs.js": async () => mod,
+    });
+    try {
+      const argA = { count: 1, nested: { tag: "first" } };
+      const argB = { count: 2, nested: { tag: "second" } };
+
+      const racePromise = t.race([
+        [api.logs.record, argA],
+        [api.logs.record, argB],
+      ]);
+
+      argA.count = 999;
+      argA.nested.tag = "corrupted-a";
+      argB.count = 888;
+      argB.nested.tag = "corrupted-b";
+
+      const report = await racePromise;
+      expect(report.conflicts).toEqual([]);
+
+      const rows = await t.query((ctx) => ctx.db.query("logs").collect());
+      expect(rows.map((r) => ({ count: r.count, tag: r.tag }))).toEqual([
+        { count: 1, tag: "first" },
+        { count: 2, tag: "second" },
+      ]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("swapping a dynamic module thunk with identical key set executes updated handler on next convexTest()", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const modules: Record<string, () => Promise<any>> = {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/dyn.js": async () => ({
+        version: queryGeneric({ args: {}, handler: async () => "v1" }),
+      }),
+    };
+
+    const t1 = convexTest(schema, modules);
+    try {
+      expect(await t1.query((anyApi as any).dyn.version, {})).toBe("v1");
+    } finally {
+      t1.dispose();
+    }
+
+    modules["./convex/dyn.js"] = async () => ({
+      version: queryGeneric({ args: {}, handler: async () => "v2" }),
+    });
+
+    const t2 = convexTest(schema, modules);
+    try {
+      expect(await t2.query((anyApi as any).dyn.version, {})).toBe("v2");
+    } finally {
+      t2.dispose();
+    }
+  });
+
+  test("background promise outliving a completed transaction fails cleanly without corrupting another world", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t1 = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    const t2 = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+
+    let releaseBg!: () => void;
+    const bgGate = new Promise<void>((resolve) => {
+      releaseBg = resolve;
+    });
+    let bgTask!: Promise<unknown>;
+
+    try {
+      await t1.run(async (ctx) => {
+        await ctx.db.insert("items", { label: "t1-initial" });
+        bgTask = (async () => {
+          await bgGate;
+          await ctx.db.insert("items", { label: "t1-late-write" });
+        })();
+      });
+
+      const t2Result = await t2.run(async (ctx) => {
+        releaseBg();
+        await expect(bgTask).rejects.toThrow();
+        await ctx.db.insert("items", { label: "t2-clean" });
+        return await ctx.db.query("items").collect();
+      });
+
+      expect(t2Result.map((r) => r.label)).toEqual(["t2-clean"]);
+      const t1Rows = await t1.query((ctx) => ctx.db.query("items").collect());
+      expect(t1Rows.map((r) => r.label)).toEqual(["t1-initial"]);
+    } finally {
+      releaseBg?.();
+      t1.dispose();
+      t2.dispose();
+    }
+  });
+
+  test("limit(NaN) and limit(-1) match cursor path across collect, first, unique, and t.race OCC", async () => {
+    const schema = defineSchema({
+      items: defineTable({ k: v.number() }),
+    });
+    const modules = { "./convex/_generated/api.js": async () => ({}) };
+    const t = convexTest(schema, modules);
+    try {
+      let id0!: any;
+      await t.run(async (ctx) => {
+        id0 = await ctx.db.insert("items", { k: 1 });
+        await ctx.db.insert("items", { k: 2 });
+      });
+
+      const directNanCollect = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(Number.NaN).collect(),
+      );
+      expect(directNanCollect).toEqual([]);
+
+      const directNegCollect = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(-1).collect(),
+      );
+      expect(directNegCollect).toEqual([]);
+
+      const directNegFirst = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(-1).first(),
+      );
+      expect(directNegFirst).toBeNull();
+
+      const directNanFirst = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(Number.NaN).first(),
+      );
+      expect(directNanFirst).toBeNull();
+
+      const directNegUnique = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(-1).unique(),
+      );
+      expect(directNegUnique).toBeNull();
+
+      const directNanUnique = await t.query((ctx) =>
+        (ctx.db.query("items") as any).limit(Number.NaN).unique(),
+      );
+      expect(directNanUnique).toBeNull();
+
+      const snap = t.snapshot();
+      const f1 = snap.fork();
+      const f2 = snap.fork();
+      const f3 = snap.fork();
+      try {
+        const rNanCollect = await f1.race([
+          (ctx) => ctx.db.patch(id0, { k: 99 }),
+          (ctx) => (ctx.db.query("items") as any).limit(Number.NaN).collect(),
+        ]);
+        expect(rNanCollect.results[1]!.status).toBe("committed");
+
+        const rNegFirst = await f2.race([
+          (ctx) => ctx.db.patch(id0, { k: 99 }),
+          (ctx) => (ctx.db.query("items") as any).limit(-1).first(),
+        ]);
+        expect(rNegFirst.results[1]!.status).toBe("committed");
+
+        const rNanUnique = await f3.race([
+          (ctx) => ctx.db.patch(id0, { k: 99 }),
+          (ctx) => (ctx.db.query("items") as any).limit(Number.NaN).unique(),
+        ]);
+        expect(rNanUnique.results[1]!.status).toBe("committed");
+      } finally {
+        f1.dispose();
+        f2.dispose();
+        f3.dispose();
+      }
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("fast-seek first() and unique() record profileOut counts after onRead limit checks", async () => {
+    const schema = defineSchema({
+      items: defineTable({ k: v.number() }),
+    });
+    const modules = { "./convex/_generated/api.js": async () => ({}) };
+    const tLim1 = convexTest({
+      schema,
+      modules,
+      transactionLimits: { documentsRead: 1 },
+    });
+    const tLim0 = convexTest({
+      schema,
+      modules,
+      transactionLimits: { documentsRead: 0 },
+    });
+    try {
+      await tLim1.run(async (ctx) => {
+        await ctx.db.insert("items", { k: 1 });
+        await ctx.db.insert("items", { k: 2 });
+      });
+      await tLim0.run(async (ctx) => {
+        await ctx.db.insert("items", { k: 1 });
+      });
+
+      const profDirectUnique = await tLim1.profile(() =>
+        tLim1.query(async (ctx) => {
+          try {
+            await ctx.db.query("items").unique();
+          } catch {}
+        }),
+      );
+      const profCursorUnique = await tLim1.profile(() =>
+        tLim1.query(async (ctx) => {
+          try {
+            await ctx.db
+              .query("items")
+              .filter((q) => q.eq(1, 1))
+              .unique();
+          } catch {}
+        }),
+      );
+      expect(profDirectUnique.queries[0]!.rowsScanned).toBe(1);
+      expect(profDirectUnique.queries[0]!.rowsReturned).toBe(1);
+      expect(profDirectUnique.queries[0]!.rowsScanned).toBe(
+        profCursorUnique.queries[0]!.rowsScanned,
+      );
+      expect(profDirectUnique.queries[0]!.rowsReturned).toBe(
+        profCursorUnique.queries[0]!.rowsReturned,
+      );
+
+      const profDirectFirst = await tLim0.profile(() =>
+        tLim0.query(async (ctx) => {
+          try {
+            await ctx.db.query("items").first();
+          } catch {}
+        }),
+      );
+      expect(profDirectFirst.queries[0]!.rowsScanned).toBe(0);
+      expect(profDirectFirst.queries[0]!.rowsReturned).toBe(0);
+      expect(profDirectFirst.queries[0]!.bytesRead).toBe(0);
+    } finally {
+      tLim1.dispose();
+      tLim0.dispose();
+    }
+  });
+
+  test("chained limit/take and limit().filter() preserve sequential operator semantics", async () => {
+    const schema = defineSchema({
+      items: defineTable({ name: v.string(), n: v.number() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        for (let i = 1; i <= 5; i++) {
+          await ctx.db.insert("items", {
+            name: i % 2 === 0 ? "even" : "odd",
+            n: i,
+          });
+        }
+      });
+
+      await t.query(async (ctx) => {
+        const q = () => ctx.db.query("items") as any;
+        expect((await q().limit(5).take(2)).map((d: any) => d.n)).toEqual([
+          1, 2,
+        ]);
+        expect((await q().limit(2).take(5)).map((d: any) => d.n)).toEqual([
+          1, 2,
+        ]);
+        expect(await q().limit(5).take(0)).toEqual([]);
+        expect(await q().limit(1).limit(0).first()).toBeNull();
+        expect(await q().limit(1).limit(0).unique()).toBeNull();
+        expect((await q().limit(2).limit(1).unique())?.n).toBe(1);
+        expect(
+          (
+            await q()
+              .limit(2)
+              .filter((f: any) => f.eq(f.field("name"), "even"))
+              .collect()
+          ).map((d: any) => d.n),
+        ).toEqual([2]);
+        expect(
+          (
+            await q()
+              .limit(2)
+              .filter((f: any) => f.eq(f.field("name"), "even"))
+              .unique()
+          )?.n,
+        ).toBe(2);
+        expect(
+          await q()
+            .limit(1)
+            .filter((f: any) => f.eq(f.field("name"), "even"))
+            .first(),
+        ).toBeNull();
+        expect(
+          (
+            await q()
+              .limit(5)
+              .filter((f: any) => f.eq(f.field("name"), "even"))
+              .take(1)
+          ).map((d: any) => d.n),
+        ).toEqual([2]);
+        expect(
+          await q()
+            .limit(2)
+            .filter((f: any) => f.eq(f.field("name"), "even"))
+            .limit(0)
+            .collect(),
+        ).toEqual([]);
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("cross-world ALS frames stay isolated for auth, requestMetadata, pagination, components, and storage", async () => {
+    const schema = defineSchema({
+      items: defineTable({ name: v.string(), n: v.number() }),
+    });
+    const compSchema = defineSchema({
+      entries: defineTable({ k: v.string() }),
+    });
+    const makeModules = () => ({
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => ({
+        whoAmI: queryGeneric({
+          args: {},
+          handler: async (ctx) =>
+            (await ctx.auth.getUserIdentity())?.subject ?? null,
+        }),
+        getReqMeta: mutationGeneric({
+          args: {},
+          handler: async (ctx) => (ctx as any).meta.getRequestMetadata(),
+        }),
+        paginateItems: queryGeneric({
+          args: {},
+          handler: async (ctx) =>
+            ctx.db.query("items").paginate({ cursor: null, numItems: 2 }),
+        }),
+      }),
+    });
+
+    const t1 = convexTest(schema, makeModules());
+    const t2 = convexTest(schema, makeModules());
+    t2.registerComponent("compA", compSchema, {
+      "./comp/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t1.run((ctx) => ctx.db.insert("items", { name: "a", n: 1 }));
+      await t2.run((ctx) => ctx.db.insert("items", { name: "b", n: 2 }));
+      const blobId = await t1.run((ctx) =>
+        ctx.storage.store(new Blob(["hello"])),
+      );
+
+      const authRes = await t1
+        .withIdentity({ subject: "alice" })
+        .action((ctx1) =>
+          t2
+            .withIdentity({ subject: "bob" })
+            .action(() => ctx1.runQuery((anyApi as any).mod.whoAmI, {})),
+        );
+      expect(authRes).toBe("alice");
+
+      const metaRes = await t1
+        .withRequestMetadata({ ip: "1.1.1.1" })
+        .action((ctx1) =>
+          t2
+            .withRequestMetadata({ ip: "2.2.2.2" })
+            .action(() => ctx1.runMutation((anyApi as any).mod.getReqMeta, {})),
+        );
+      expect(metaRes.ip).toBe("1.1.1.1");
+
+      const pageRes = await t1.query((ctx1) =>
+        t2.query(async (ctx2) => {
+          await ctx2.db.query("items").paginate({ cursor: null, numItems: 2 });
+          return await (ctx1 as any).runQuery(
+            (anyApi as any).mod.paginateItems,
+            {},
+          );
+        }),
+      );
+      expect(pageRes.page).toHaveLength(1);
+
+      const compAuthRes = await t1
+        .withIdentity({ subject: "alice" })
+        .action((ctx1) =>
+          t2.runInComponent("compA", () =>
+            ctx1.runQuery((anyApi as any).mod.whoAmI, {}),
+          ),
+        );
+      expect(compAuthRes).toBe("alice");
+
+      const compMod = {
+        "./convex/_generated/api.js": async () => ({}),
+        "./convex/comp.js": async () => ({
+          whoami: queryGeneric({
+            args: {},
+            handler: async (ctx) =>
+              (await ctx.auth.getUserIdentity())?.subject ?? null,
+          }),
+        }),
+      };
+      const t1Comp = t1.registerComponent("comp1", defineSchema({}), compMod);
+      expect(
+        await t1
+          .withIdentity({ subject: "alice" })
+          .action((ctx1) => ctx1.runQuery((t1Comp as any).comp.whoami, {})),
+      ).toBeNull();
+      expect(
+        await t1
+          .withIdentity({ subject: "alice" })
+          .action((ctx1) =>
+            t2
+              .withIdentity({ subject: "bob" })
+              .query(() => ctx1.runQuery((t1Comp as any).comp.whoami, {})),
+          ),
+      ).toBeNull();
+
+      const blobText = await t1.action((ctx1) =>
+        t2.mutation(async () => {
+          const blob = await ctx1.storage.get(blobId);
+          return await blob?.text();
+        }),
+      );
+      expect(blobText).toBe("hello");
+    } finally {
+      t1.dispose();
+      t2.dispose();
+    }
+  });
+
+  test("t.profile() continuation outliving outer UDF overrideOwner does not throw or read stale overrides", async () => {
+    const schema = defineSchema({
+      items: defineTable({ name: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    const originalFetch = globalThis.fetch;
+    const baseFetch = (async () => new Response("base-fetch")) as typeof fetch;
+    try {
+      globalThis.fetch = baseFetch;
+
+      let releaseSet!: () => void;
+      const setGate = new Promise<void>((resolve) => {
+        releaseSet = resolve;
+      });
+      let bgSet!: Promise<unknown>;
+      await t.action(async () => {
+        bgSet = t.profile(async () => {
+          await setGate;
+          globalThis.fetch = baseFetch;
+          return "ok";
+        });
+      });
+      releaseSet();
+      const setResult = (await bgSet) as { result: string };
+      expect(setResult.result).toBe("ok");
+
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      let bgRead!: Promise<{ result: string }>;
+      await t.action(async () => {
+        globalThis.fetch = (async () =>
+          new Response("dead-action-fetch")) as typeof fetch;
+        bgRead = t.profile(async () => {
+          await readGate;
+          const res = await globalThis.fetch("https://example.com");
+          return await res.text();
+        });
+      });
+
+      let observed!: string;
+      await t.mutation(async () => {
+        releaseRead();
+        observed = (await bgRead).result;
+      });
+      expect(observed).toBe("base-fetch");
+    } finally {
+      globalThis.fetch = originalFetch;
       t.dispose();
     }
   });

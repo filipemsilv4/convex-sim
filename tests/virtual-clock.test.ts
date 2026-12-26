@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { defineSchema, defineTable, httpActionGeneric, httpRouter } from "convex/server";
+import {
+  anyApi,
+  defineSchema,
+  defineTable,
+  httpActionGeneric,
+  httpRouter,
+  internalMutationGeneric,
+  mutationGeneric,
+  queryGeneric,
+} from "convex/server";
 import { v } from "convex/values";
 import {
   abandonScheduledFunctions,
@@ -12,6 +21,7 @@ import {
   type ScheduledFunctionFailureEvent,
 } from "../src/index.js";
 import { PersistentBTree } from "../src/engine/btree.js";
+import { Scheduler } from "../src/harness/scheduler.js";
 
 const schema = defineSchema({
   ticks: defineTable({
@@ -1667,6 +1677,176 @@ describe("per-job timer scheduler regressions", () => {
       vi.advanceTimersByTime(5_000);
       await t.finishInProgressScheduledFunctions();
       expect(await t.query(api.clock.listTicks, {})).toEqual([]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("nested scheduler rollback at depth >= 2 drops child job and child cancel while preserving parent job", async () => {
+    const nestedSchema = defineSchema({
+      ticks: defineTable({ label: v.string() }),
+    });
+    const nestedApi = anyApi as any;
+    const mod = {
+      record: internalMutationGeneric({
+        args: { label: v.string() },
+        handler: async (ctx, { label }) => {
+          await ctx.db.insert("ticks", { label });
+        },
+      }),
+      depth2ScheduleAndFail: internalMutationGeneric({
+        args: { parentJobId: v.id("_scheduled_functions") },
+        handler: async (ctx, { parentJobId }) => {
+          await ctx.scheduler.runAfter(10, nestedApi.nested.record, {
+            label: "job-B-from-depth2",
+          });
+          await ctx.scheduler.cancel(parentJobId);
+          throw new Error("depth2-boom");
+        },
+      }),
+      depth1CallDepth2: internalMutationGeneric({
+        args: { parentJobId: v.id("_scheduled_functions") },
+        handler: async (ctx, { parentJobId }) => {
+          await ctx.runMutation(nestedApi.nested.depth2ScheduleAndFail, {
+            parentJobId,
+          });
+        },
+      }),
+      parentOrchestrator: mutationGeneric({
+        args: {},
+        handler: async (ctx) => {
+          const jobA = await ctx.scheduler.runAfter(
+            10,
+            nestedApi.nested.record,
+            { label: "job-A-from-parent" },
+          );
+          let caughtMsg = "";
+          try {
+            await ctx.runMutation(nestedApi.nested.depth1CallDepth2, {
+              parentJobId: jobA,
+            });
+          } catch (err) {
+            caughtMsg = (err as Error).message;
+          }
+          return { caughtMsg };
+        },
+      }),
+      listTicks: queryGeneric({
+        args: {},
+        handler: async (ctx) => await ctx.db.query("ticks").collect(),
+      }),
+    };
+
+    const t = convexTest(nestedSchema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/nested.js": async () => mod,
+    });
+    try {
+      const res = await t.mutation(nestedApi.nested.parentOrchestrator, {});
+      expect(res.caughtMsg).toContain("depth2-boom");
+
+      await t.advanceTime(100);
+      const rows = await t.query(nestedApi.nested.listTicks, {});
+      expect(rows.map((r: any) => r.label)).toEqual(["job-A-from-parent"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("snapshot after scheduling and canceling jobs does not alias EMPTY_SCHEDULER_SNAPSHOT or reset _nextSeq on restore", async () => {
+    const fakeGlobal = {
+      _disposed: false,
+      _clockOffsetMs: 0,
+      transactionManager: {
+        getLastCommitTs: () => 0n,
+        isInTransaction: () => false,
+      },
+    } as any;
+    const scheduler = new Scheduler(fakeGlobal, false);
+    try {
+      const freshEmptySnap = scheduler.snapshot();
+      expect(freshEmptySnap.nextSeq).toBe(0);
+
+      scheduler.startTransaction();
+      scheduler.stageJob({
+        jobId: "10000_scheduled_functions" as any,
+        componentPath: "",
+        functionPath: { componentPath: "", udfPath: "a:b" },
+        args: {},
+        name: "a:b",
+        scheduledTime: 10_000,
+      });
+      scheduler.commit(false);
+
+      scheduler.startTransaction();
+      scheduler.stageCancel("10000_scheduled_functions" as any);
+      scheduler.commit(false);
+
+      const idleAfterCancelSnap = scheduler.snapshot();
+      expect(idleAfterCancelSnap).not.toBe(freshEmptySnap);
+      expect(idleAfterCancelSnap.nextSeq).toBe(1);
+
+      scheduler.startTransaction();
+      scheduler.stageJob({
+        jobId: "10001_scheduled_functions" as any,
+        componentPath: "",
+        functionPath: { componentPath: "", udfPath: "a:c" },
+        args: {},
+        name: "a:c",
+        scheduledTime: 20_000,
+      });
+      scheduler.commit(false);
+      expect(scheduler.snapshot().nextSeq).toBe(2);
+
+      scheduler.restore(idleAfterCancelSnap, false);
+      expect(scheduler.snapshot().nextSeq).toBe(1);
+
+      scheduler.startTransaction();
+      scheduler.stageJob({
+        jobId: "10002_scheduled_functions" as any,
+        componentPath: "",
+        functionPath: { componentPath: "", udfPath: "a:d" },
+        args: {},
+        name: "a:d",
+        scheduledTime: 30_000,
+      });
+      scheduler.commit(false);
+      const afterRestoreSnap = scheduler.snapshot();
+      expect(afterRestoreSnap.nextSeq).toBe(2);
+    } finally {
+      scheduler.dispose();
+    }
+
+    const t = createTest();
+    try {
+      const id1 = await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 5_000,
+        label: "canceled-before-snap",
+      });
+      await t.mutation(api.clock.cancelInMutation, { id: id1 });
+      const snap = t.snapshot();
+
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 5_000,
+        label: "discarded-by-restore",
+      });
+      t.restore(snap);
+
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 100,
+        label: "after-restore-first",
+      });
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 100,
+        label: "after-restore-second",
+      });
+
+      await t.advanceTime(200);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual([
+        "after-restore-first",
+        "after-restore-second",
+      ]);
     } finally {
       t.dispose();
     }

@@ -27,9 +27,9 @@ server: { deps: { inline: ["convex-test", "convex-sim"] } }
 
 | Runner | Time | Relative time | Speedup |
 | --- | ---: | --- | ---: |
-| `convex-sim` + `snapshot()`/`fork()` | 96ms | ▎ | 88.21× |
-| `convex-sim` (drop-in) | 0.66s | █▌ | 12.91× |
-| `convex-test` | 8.47s | ████████████████████ | baseline |
+| `convex-sim` + `snapshot()`/`fork()` | 83ms | ▏ | 213.63× |
+| `convex-sim` (drop-in) | 0.40s | ▍ | 44.13× |
+| `convex-test` | 17.67s | ████████████████████ | baseline |
 
 See [full benchmarks](#official-convex-repositories) for all 8 official `get-convex/*` repos, `@edge-runtime/vm` numbers, and memory usage.
 
@@ -291,12 +291,12 @@ Head-to-head synthetic scale workloads comparing built `convex-sim` (`dist/index
 
 | Workload | Node (stock -> sim) | Relative time | Speedup | ΔRSS (stock -> sim) | Δheap (stock -> sim) | EdgeVM speedup |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| **B1** Org Directory Pagination (6.3k docs, 60× paginate) | `2547.9 ms` -> `33.7 ms` | `▎░░░░░░░░░░░░░░░░░░░` 1.3% | **75.54×** | `+69.5 MB` -> `+24.7 MB` | `+7.2 MB` -> `+6.5 MB` | **835.36×** (`27.0 s` -> `32.3 ms`) |
-| **B2** Batched Offboarding Drain (3k rows, batches of 50) | `704.4 ms` -> `32.0 ms` | `▉░░░░░░░░░░░░░░░░░░░` 4.5% | **22.00×** | `+31.0 MB` -> `+23.0 MB` | `+5.0 MB` -> `+3.5 MB` | - |
-| **B3** 500-Test Multi-Component Suite (`@convex-dev/workflow`, drop-in) | `8471.7 ms` -> `656.4 ms` | `█▌░░░░░░░░░░░░░░░░░░` 7.7% | **12.91×** | `+76.9 MB` -> `+178.0 MB` | `+4.2 MB` -> `+4.7 MB` | **19.91×** (`15.1 s` -> `758.4 ms`) |
-| **B3** 500-Test Multi-Component Suite (`+ snapshot()/fork()`) | `8471.7 ms` -> `96.0 ms` | `▎░░░░░░░░░░░░░░░░░░░` 1.1% | **88.21×** | `+76.9 MB` -> `+63.1 MB` *(500 live forks)* | `+4.2 MB` -> `+19.7 MB` *(500 live forks)* | **136.26×** (`15.1 s` -> `110.8 ms`) |
-| **B4** Small-Table Union CRUD (50 rows, 500 ops, 8-variant union) | `188.7 ms` -> `50.2 ms` | `█████▍░░░░░░░░░░░░░░` 26.6% | **3.76×** | `+25.0 MB` -> `+25.4 MB` | `+3.4 MB` -> `+3.5 MB` | **20.27×** (`624.1 ms` -> `30.8 ms`) |
-| **B5** 10k Compound Range & Reverse Seek (5 orgs) | `4153.4 ms` -> `187.4 ms` | `▉░░░░░░░░░░░░░░░░░░░` 4.5% | **22.17×** | `+95.7 MB` -> `+36.0 MB` | `+7.9 MB` -> `+9.2 MB` | - |
+| **B1** Org Directory Pagination (6.3k docs, 60× paginate) | `4917.7 ms` -> `38.3 ms` | `▏░░░░░░░░░░░░░░░░░░░` 0.8% | **128.56×** | `+84.8 MB` -> `+22.0 MB` | `+7.2 MB` -> `+6.0 MB` | **1179.00×** (`34.9 s` -> `29.6 ms`) |
+| **B2** Batched Offboarding Drain (3k rows, batches of 50) | `1035.7 ms` -> `48.9 ms` | `█░░░░░░░░░░░░░░░░░░░` 4.7% | **21.18×** | `+31.0 MB` -> `+22.0 MB` | `+5.0 MB` -> `+3.5 MB` | - |
+| **B3** 500-Test Multi-Component Suite (`@convex-dev/workflow`, drop-in) | `17669.2 ms` -> `400.4 ms` | `▍░░░░░░░░░░░░░░░░░░░` 2.3% | **44.13×** | `+71.7 MB` -> `+29.4 MB` | `+4.2 MB` -> `+4.7 MB` | **48.01×** (`19.8 s` -> `413.3 ms`) |
+| **B3** 500-Test Multi-Component Suite (`+ snapshot()/fork()`) | `17669.2 ms` -> `82.7 ms` | `▏░░░░░░░░░░░░░░░░░░░` 0.5% | **213.63×** | `+71.7 MB` -> `+33.9 MB` *(500 live forks)* | `+4.2 MB` -> `+9.4 MB` *(500 live forks)* | **423.40×** (`19.8 s` -> `46.9 ms`) |
+| **B4** Small-Table Union CRUD (50 rows, 500 ops, 8-variant union) | `201.3 ms` -> `21.9 ms` | `██▏░░░░░░░░░░░░░░░░░` 10.9% | **9.19×** | `+25.5 MB` -> `+17.5 MB` | `+3.4 MB` -> `+3.5 MB` | **35.87×** (`627.0 ms` -> `17.5 ms`) |
+| **B5** 10k Compound Range & Reverse Seek (5 orgs) | `2688.7 ms` -> `44.5 ms` | `▎░░░░░░░░░░░░░░░░░░░` 1.7% | **60.39×** | `+86.9 MB` -> `+33.9 MB` | `+8.0 MB` -> `+7.7 MB` | - |
 
 Reproduce in one command (regenerates `bench/results.json` and `bench/RESULTS.md`):
 
@@ -351,7 +351,7 @@ Core stock `convex-test@0.0.76` bugs fixed in `convex-sim` and verified both sid
 
 ## Versioning & Upstream Tracking
 
-- **Version scheme:** `<convexMajor>.<convexMinor>.<ourPatch>` (currently **`1.52.0`**, targeting `convex@1.52`).
+- **Version scheme:** `<convexMajor>.<convexMinor>.<ourPatch>` (currently **`1.52.2`**, targeting `convex@1.52`).
 - **Peer dependency range:** `"convex": "^1.46.0"` with zero deep imports into `convex/*` internals (guarded by [tests/sdk-surface-parity.test.ts](https://github.com/filipemsilv4/convex-sim/blob/main/tests/sdk-surface-parity.test.ts)).
 - **npm dist-tags:** `latest`, `convex-1.52`, and `compat-convex-test-0.0.76`.
 - **Upstream manifest:** [UPSTREAM.json](https://github.com/filipemsilv4/convex-sim/blob/main/UPSTREAM.json) pins exact `convex`, `convex-test@0.0.76`, and `convex-local-backend` versions, commit SHAs, and SHA-256 hashes for every synced conformance file under `convex/` (verified in CI by `node scripts/sync-upstream.mjs --verify`).

@@ -107,7 +107,8 @@ export interface TransactionLayer {
   readonly lock: NestedLock;
   active: boolean;
   readonly readOnly: boolean;
-  readonly dirtyComponents: Set<PersistentDatabase>;
+  dirtyDb0: PersistentDatabase | null;
+  dirtyDbsExtra: Set<PersistentDatabase> | null;
 }
 
 export class NestedLock {
@@ -178,7 +179,7 @@ export interface ConvexGlobal {
   sharedCounters: SharedCounters;
   _clockOffsetMs: number;
   _disposed: boolean;
-  _failureListeners: Set<(job: any) => void>;
+  _failureListeners: Set<(job: any) => void> | null;
 }
 
 export interface ConvexFrame {
@@ -188,6 +189,8 @@ export interface ConvexFrame {
   reqMeta: RequestMetadataFake | undefined;
   auth: AuthFake | undefined;
   globalOverrides: Record<string, unknown> | undefined;
+  overridesShared: boolean;
+  overrideOwner: ConvexFrame | undefined;
   overriddenBits: number;
   txTime: number | undefined;
   profileSession: ProfileSession | undefined;
@@ -227,16 +230,34 @@ const PATCHABLE_GLOBAL_INDEX = new Map<string, number>(
   PATCHABLE_GLOBALS.map((key, idx) => [key, idx]),
 );
 
-export const ACTION_OVERRIDE_BITS = 1 << PATCHABLE_GLOBAL_INDEX.get("Date")!;
+const DATE_GLOBAL_IDX = PATCHABLE_GLOBAL_INDEX.get("Date")!;
+const SET_TIMEOUT_GLOBAL_IDX = PATCHABLE_GLOBAL_INDEX.get("setTimeout")!;
+const CLEAR_TIMEOUT_GLOBAL_IDX = PATCHABLE_GLOBAL_INDEX.get("clearTimeout")!;
+
+export const ACTION_OVERRIDE_BITS = 1 << DATE_GLOBAL_IDX;
 export const TX_OVERRIDE_BITS =
   ACTION_OVERRIDE_BITS |
   (1 << PATCHABLE_GLOBAL_INDEX.get("fetch")!) |
-  (1 << PATCHABLE_GLOBAL_INDEX.get("setTimeout")!) |
-  (1 << PATCHABLE_GLOBAL_INDEX.get("clearTimeout")!) |
+  (1 << SET_TIMEOUT_GLOBAL_IDX) |
+  (1 << CLEAR_TIMEOUT_GLOBAL_IDX) |
   (1 << PATCHABLE_GLOBAL_INDEX.get("setInterval")!) |
   (1 << PATCHABLE_GLOBAL_INDEX.get("clearInterval")!);
 
 const GLOBAL_ISOLATION_SYMBOL = Symbol.for("convex-sim.globalIsolation.v1");
+const PROXY_BASE_READER_SYMBOL = Symbol.for("convex-sim.proxyBaseReader.v1");
+
+const lookupGetter = (
+  Object.prototype as {
+    __lookupGetter__?: (prop: string) => (() => unknown) | undefined;
+  }
+).__lookupGetter__;
+const lookupSetter = (
+  Object.prototype as {
+    __lookupSetter__?: (
+      prop: string,
+    ) => ((value: unknown) => void) | undefined;
+  }
+).__lookupSetter__;
 
 type ForeignConvexGlobal = {
   syscall?: (op: string, args: string) => string;
@@ -257,6 +278,8 @@ interface GlobalIsolationState {
   globalProxySetters: WeakMap<() => unknown, (value: unknown) => void>;
   installedGetters: Array<(() => unknown) | undefined>;
   installedSetters: Array<((value: unknown) => void) | undefined>;
+  baseGlobalReaders: Array<(() => unknown) | undefined>;
+  nonConfigurableMask: number;
   previousConvexGlobal: ForeignConvexGlobal | null;
   proxyInstalled: boolean;
   dispatchSyscall: (op: string, args: string) => string;
@@ -329,6 +352,8 @@ const isolationState: GlobalIsolationState = (() => {
       globalProxySetters: new WeakMap(),
       installedGetters: new Array(PATCHABLE_GLOBALS.length),
       installedSetters: new Array(PATCHABLE_GLOBALS.length),
+      baseGlobalReaders: new Array(PATCHABLE_GLOBALS.length),
+      nonConfigurableMask: 0,
       previousConvexGlobal: null,
       proxyInstalled: false,
       dispatchSyscall,
@@ -337,6 +362,9 @@ const isolationState: GlobalIsolationState = (() => {
       convexProxySingleton,
     };
     g[GLOBAL_ISOLATION_SYMBOL] = state;
+  } else {
+    state.baseGlobalReaders ??= new Array(PATCHABLE_GLOBALS.length);
+    state.nonConfigurableMask ??= 0;
   }
   return state;
 })();
@@ -379,23 +407,42 @@ export function findActiveNestedLock(
   return findNestedLock(transactionManager, true);
 }
 
+const readGlobalDate = (): DateConstructor => globalThis.Date;
+const readGlobalSetTimeout = (): typeof globalThis.setTimeout =>
+  globalThis.setTimeout;
+const readGlobalClearTimeout = (): typeof globalThis.clearTimeout =>
+  globalThis.clearTimeout;
+
+function readBaseGlobal<T>(idx: number, fallback: () => T): T {
+  const reader = isolationState.baseGlobalReaders[idx];
+  const expectedGet = isolationState.installedGetters[idx];
+  if (
+    reader !== undefined &&
+    expectedGet !== undefined &&
+    lookupGetter !== undefined &&
+    lookupGetter.call(globalThis, PATCHABLE_GLOBALS[idx]!) === expectedGet
+  ) {
+    return reader() as T;
+  }
+  return convexFrameStorage.exit(fallback);
+}
+
 export function virtualNow(convexGlobal: { _clockOffsetMs: number }): number {
   const offset = convexGlobal._clockOffsetMs;
-  return Math.trunc(
-    convexFrameStorage.exit(() => globalThis.Date.now()) + offset,
-  );
+  const BaseDate = readBaseGlobal(DATE_GLOBAL_IDX, readGlobalDate);
+  return Math.trunc(BaseDate.now() + offset);
 }
 
 export function frameworkGetSetTimeout(): typeof globalThis.setTimeout {
-  return convexFrameStorage.exit(() => globalThis.setTimeout);
+  return readBaseGlobal(SET_TIMEOUT_GLOBAL_IDX, readGlobalSetTimeout);
 }
 
 export function frameworkGetClearTimeout(): typeof globalThis.clearTimeout {
-  return convexFrameStorage.exit(() => globalThis.clearTimeout);
+  return readBaseGlobal(CLEAR_TIMEOUT_GLOBAL_IDX, readGlobalClearTimeout);
 }
 
 export function frameworkBaseDate(): DateConstructor {
-  return convexFrameStorage.exit(() => globalThis.Date);
+  return readBaseGlobal(DATE_GLOBAL_IDX, readGlobalDate);
 }
 
 function createDisallowedInTransaction(
@@ -417,8 +464,16 @@ const DISALLOWED_SET_INTERVAL = createDisallowedInTransaction("setInterval");
 const DISALLOWED_CLEAR_INTERVAL =
   createDisallowedInTransaction("clearInterval");
 
+export const EMPTY_GLOBAL_OVERRIDES: Record<string, unknown> = Object.freeze(
+  {},
+);
+
 const virtualDateCache = new WeakMap<DateConstructor, DateConstructor>();
 const virtualDateProxies = new WeakSet<object>();
+let lastBaseDate: DateConstructor | null = null;
+let lastVirtualDate: DateConstructor | null = null;
+let lastTxOverrides: Record<string, unknown> | null = null;
+let lastActionOverrides: Record<string, unknown> | null = null;
 
 function resolveVirtualTime(BaseDate: DateConstructor): number | null {
   const frame = convexFrameStorage.getStore();
@@ -432,51 +487,72 @@ function resolveVirtualTime(BaseDate: DateConstructor): number | null {
 }
 
 export function getVirtualDate(BaseDate: DateConstructor): DateConstructor {
+  if (BaseDate === lastBaseDate) {
+    return lastVirtualDate!;
+  }
   if (virtualDateProxies.has(BaseDate)) {
     return BaseDate;
   }
-  const cached = virtualDateCache.get(BaseDate);
-  if (cached !== undefined) {
-    return cached;
-  }
+  let proxy = virtualDateCache.get(BaseDate);
+  if (proxy === undefined) {
+    const virtualNowFn = (): number =>
+      resolveVirtualTime(BaseDate) ?? BaseDate.now();
 
-  const virtualNowFn = (): number =>
-    resolveVirtualTime(BaseDate) ?? BaseDate.now();
-
-  const proxy = new Proxy(BaseDate, {
-    get(target, property, receiver) {
-      if (property === "now") {
-        return virtualNowFn;
-      }
-      return Reflect.get(target, property, receiver);
-    },
-    construct(target, args, newTarget) {
-      if (args.length === 0) {
+    proxy = new Proxy(BaseDate, {
+      get(target, property, receiver) {
+        if (property === "now") {
+          return virtualNowFn;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+      construct(target, args, newTarget) {
+        if (args.length === 0) {
+          const ts = resolveVirtualTime(BaseDate);
+          if (ts !== null) {
+            return Reflect.construct(target, [ts], newTarget);
+          }
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+      apply(target, thisArg, args) {
         const ts = resolveVirtualTime(BaseDate);
         if (ts !== null) {
-          return Reflect.construct(target, [ts], newTarget);
+          return new BaseDate(ts).toString();
         }
-      }
-      return Reflect.construct(target, args, newTarget);
-    },
-    apply(target, thisArg, args) {
-      const ts = resolveVirtualTime(BaseDate);
-      if (ts !== null) {
-        return new BaseDate(ts).toString();
-      }
-      return Reflect.apply(target, thisArg, args);
-    },
-  });
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
 
-  virtualDateProxies.add(proxy);
-  virtualDateCache.set(BaseDate, proxy);
+    virtualDateProxies.add(proxy);
+    virtualDateCache.set(BaseDate, proxy);
+  }
+  lastBaseDate = BaseDate;
+  lastVirtualDate = proxy;
+  lastTxOverrides = {
+    Date: proxy,
+    fetch: DISALLOWED_FETCH,
+    setTimeout: DISALLOWED_SET_TIMEOUT,
+    clearTimeout: DISALLOWED_CLEAR_TIMEOUT,
+    setInterval: DISALLOWED_SET_INTERVAL,
+    clearInterval: DISALLOWED_CLEAR_INTERVAL,
+  };
+  lastActionOverrides = {
+    Date: proxy,
+  };
   return proxy;
 }
 
 export function createTransactionGlobalOverrides(): Record<string, unknown> {
   const BaseDate = frameworkBaseDate();
+  if (BaseDate === lastBaseDate && lastTxOverrides !== null) {
+    return lastTxOverrides;
+  }
+  const vDate = getVirtualDate(BaseDate);
+  if (BaseDate === lastBaseDate && lastTxOverrides !== null) {
+    return lastTxOverrides;
+  }
   return {
-    Date: getVirtualDate(BaseDate),
+    Date: vDate,
     fetch: DISALLOWED_FETCH,
     setTimeout: DISALLOWED_SET_TIMEOUT,
     clearTimeout: DISALLOWED_CLEAR_TIMEOUT,
@@ -486,8 +562,16 @@ export function createTransactionGlobalOverrides(): Record<string, unknown> {
 }
 
 export function createActionGlobalOverrides(): Record<string, unknown> {
+  const BaseDate = frameworkBaseDate();
+  if (BaseDate === lastBaseDate && lastActionOverrides !== null) {
+    return lastActionOverrides;
+  }
+  const vDate = getVirtualDate(BaseDate);
+  if (BaseDate === lastBaseDate && lastActionOverrides !== null) {
+    return lastActionOverrides;
+  }
   return {
-    Date: getVirtualDate(frameworkBaseDate()),
+    Date: vDate,
   };
 }
 
@@ -496,14 +580,29 @@ export function installGlobalProxies(): void {
   const {
     installedGetters,
     installedSetters,
+    baseGlobalReaders,
     globalProxySetters,
     overriddenGlobalRefCounts,
   } = isolationState;
 
   for (let idx = 0; idx < PATCHABLE_GLOBALS.length; idx++) {
+    const bit = 1 << idx;
+    if ((isolationState.nonConfigurableMask & bit) !== 0) {
+      continue;
+    }
     const key = PATCHABLE_GLOBALS[idx]!;
-    const descriptor = Object.getOwnPropertyDescriptor(g, key);
     const expectedGet = installedGetters[idx];
+    if (
+      expectedGet !== undefined &&
+      lookupGetter !== undefined &&
+      lookupSetter !== undefined &&
+      lookupGetter.call(g, key) === expectedGet &&
+      lookupSetter.call(g, key) === installedSetters[idx]
+    ) {
+      continue;
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(g, key);
     if (
       expectedGet !== undefined &&
       descriptor !== undefined &&
@@ -513,7 +612,12 @@ export function installGlobalProxies(): void {
       continue;
     }
     if (descriptor === undefined) {
-      if (!(key in g)) continue;
+      if (!(key in g)) {
+        installedGetters[idx] = undefined;
+        installedSetters[idx] = undefined;
+        baseGlobalReaders[idx] = undefined;
+        continue;
+      }
     } else {
       const installedSetter =
         descriptor.get !== undefined
@@ -522,9 +626,21 @@ export function installGlobalProxies(): void {
       if (installedSetter !== undefined && installedSetter === descriptor.set) {
         installedGetters[idx] = descriptor.get;
         installedSetters[idx] = installedSetter;
+        baseGlobalReaders[idx] = (
+          descriptor.get as unknown as Record<
+            symbol,
+            (() => unknown) | undefined
+          >
+        )[PROXY_BASE_READER_SYMBOL];
         continue;
       }
-      if (descriptor.configurable === false) continue;
+      if (descriptor.configurable === false) {
+        isolationState.nonConfigurableMask |= bit;
+        installedGetters[idx] = undefined;
+        installedSetters[idx] = undefined;
+        baseGlobalReaders[idx] = undefined;
+        continue;
+      }
     }
 
     let originalDescriptor = descriptor;
@@ -539,13 +655,17 @@ export function installGlobalProxies(): void {
 
     let defaultDescriptor = originalDescriptor;
     let hasValue = "value" in defaultDescriptor;
-    const bit = 1 << idx;
+    const readBase = hasValue ? () => defaultDescriptor.value : undefined;
 
     const get = () => {
       if ((isolationState.overriddenGlobalsMask & bit) !== 0) {
-        const overrides = convexFrameStorage.getStore()?.globalOverrides;
-        if (overrides !== undefined && key in overrides) {
-          return overrides[key];
+        const frame = convexFrameStorage.getStore();
+        if (frame !== undefined) {
+          const owner = frame.overrideOwner ?? frame;
+          const overrides = owner.globalOverrides;
+          if (overrides !== undefined && key in overrides) {
+            return overrides[key];
+          }
         }
       }
       if (hasValue) {
@@ -572,10 +692,17 @@ export function installGlobalProxies(): void {
 
     const set = (value: unknown) => {
       const frame = convexFrameStorage.getStore();
-      if (frame?.globalOverrides !== undefined) {
-        frame.globalOverrides[key] = value;
-        if ((frame.overriddenBits & bit) === 0) {
-          frame.overriddenBits |= bit;
+      const owner =
+        frame !== undefined ? (frame.overrideOwner ?? frame) : undefined;
+      if (owner !== undefined && owner.globalOverrides !== undefined) {
+        if (owner.overridesShared) {
+          const copy = { ...owner.globalOverrides };
+          owner.globalOverrides = copy;
+          owner.overridesShared = false;
+        }
+        owner.globalOverrides[key] = value;
+        if ((owner.overriddenBits & bit) === 0) {
+          owner.overriddenBits |= bit;
           if (overriddenGlobalRefCounts[idx] === 0) {
             isolationState.overriddenGlobalsMask |= bit;
           }
@@ -598,15 +725,40 @@ export function installGlobalProxies(): void {
         enumerable: descriptor?.enumerable ?? false,
       });
       globalProxySetters.set(get, set);
+      if (readBase !== undefined) {
+        (
+          get as unknown as Record<symbol, (() => unknown) | undefined>
+        )[PROXY_BASE_READER_SYMBOL] = readBase;
+      }
       installedGetters[idx] = get;
       installedSetters[idx] = set;
-    } catch {}
+      baseGlobalReaders[idx] = readBase;
+    } catch {
+      installedGetters[idx] = undefined;
+      installedSetters[idx] = undefined;
+      baseGlobalReaders[idx] = undefined;
+    }
   }
 }
 
 function retainKnownOverrideBits(bits: number): number {
   if (bits === 0) return 0;
   const refCounts = isolationState.overriddenGlobalRefCounts;
+  if (bits === TX_OVERRIDE_BITS) {
+    isolationState.overriddenGlobalsMask |= TX_OVERRIDE_BITS;
+    refCounts[0] = refCounts[0]! + 1;
+    refCounts[1] = refCounts[1]! + 1;
+    refCounts[2] = refCounts[2]! + 1;
+    refCounts[3] = refCounts[3]! + 1;
+    refCounts[4] = refCounts[4]! + 1;
+    refCounts[5] = refCounts[5]! + 1;
+    return bits;
+  }
+  if (bits === ACTION_OVERRIDE_BITS) {
+    isolationState.overriddenGlobalsMask |= ACTION_OVERRIDE_BITS;
+    refCounts[5] = refCounts[5]! + 1;
+    return bits;
+  }
   let remaining = bits;
   for (let idx = 0; remaining !== 0; idx++, remaining >>>= 1) {
     if ((remaining & 1) !== 0) {
@@ -621,10 +773,33 @@ function retainKnownOverrideBits(bits: number): number {
 
 function releaseFrameOverrides(frame: ConvexFrame): void {
   frame.globalOverrides = undefined;
+  frame.overridesShared = false;
   let bits = frame.overriddenBits;
   if (bits === 0) return;
   frame.overriddenBits = 0;
   const refCounts = isolationState.overriddenGlobalRefCounts;
+  if (bits === TX_OVERRIDE_BITS) {
+    let clearMask = 0;
+    for (let idx = 0; idx < 6; idx++) {
+      const next = refCounts[idx]! - 1;
+      refCounts[idx] = next;
+      if (next === 0) {
+        clearMask |= 1 << idx;
+      }
+    }
+    if (clearMask !== 0) {
+      isolationState.overriddenGlobalsMask &= ~clearMask;
+    }
+    return;
+  }
+  if (bits === ACTION_OVERRIDE_BITS) {
+    const next = refCounts[5]! - 1;
+    refCounts[5] = next;
+    if (next === 0) {
+      isolationState.overriddenGlobalsMask &= ~ACTION_OVERRIDE_BITS;
+    }
+    return;
+  }
   for (let idx = 0; bits !== 0; idx++, bits >>>= 1) {
     if ((bits & 1) !== 0) {
       const next = refCounts[idx]! - 1;
@@ -644,6 +819,7 @@ export async function runInUdfFrame<T>(
     reqMeta: RequestMetadataFake;
     auth: AuthFake;
     globalOverrides: Record<string, unknown>;
+    overridesShared?: boolean;
     knownOverrideBits: number;
     txTime: number | undefined;
     isNested: boolean;
@@ -664,6 +840,8 @@ export async function runInUdfFrame<T>(
     reqMeta: options.reqMeta,
     auth: options.auth,
     globalOverrides: options.globalOverrides,
+    overridesShared: options.overridesShared === true,
+    overrideOwner: undefined,
     overriddenBits: initialBits,
     txTime: options.txTime,
     profileSession: sameGlobal ? current?.profileSession : undefined,
@@ -696,6 +874,8 @@ export function runWithConvexGlobal<T>(
     reqMeta: undefined,
     auth: undefined,
     globalOverrides: undefined,
+    overridesShared: false,
+    overrideOwner: undefined,
     overriddenBits: 0,
     txTime: undefined,
     profileSession: undefined,
@@ -711,13 +891,19 @@ export function runWithProfileSession<T>(
 ): Promise<T> {
   const current = convexFrameStorage.getStore();
   const sameGlobal = current?.convexGlobal === convexGlobal;
+  const overrideOwner =
+    sameGlobal && current !== undefined
+      ? (current.overrideOwner ?? current)
+      : undefined;
   const frame: ConvexFrame = {
     convexGlobal,
     nestedTx: current?.nestedTx,
     execCtx: sameGlobal ? current?.execCtx : undefined,
     reqMeta: sameGlobal ? current?.reqMeta : undefined,
     auth: sameGlobal ? current?.auth : undefined,
-    globalOverrides: sameGlobal ? current?.globalOverrides : undefined,
+    globalOverrides: undefined,
+    overridesShared: false,
+    overrideOwner,
     overriddenBits: 0,
     txTime: sameGlobal ? current?.txTime : undefined,
     profileSession: session,

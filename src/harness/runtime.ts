@@ -53,7 +53,7 @@ import {
 } from "convex/server";
 import { convexToJson, jsonToConvex, type Value } from "convex/values";
 import { PersistentDatabase, type TxFrame } from "../engine/database.js";
-import { rawKeys } from "../engine/intrinsics.js";
+import { rawDefineProperty, rawHasOwn, rawKeys } from "../engine/intrinsics.js";
 import { OccConflictError, detectOccConflict } from "../engine/occ.js";
 import {
   TransactionMetricsTracker,
@@ -62,7 +62,6 @@ import {
 import type {
   ComponentDbSnapshot,
   DocumentId,
-  NormalizeMode,
   OccReadInterval,
   OccWriteDelta,
   OccWriteEntry,
@@ -77,15 +76,17 @@ import {
 } from "../engine/validators.js";
 import {
   computeConvexValueSize,
-  hasPendingValues,
   isSimpleObject,
+  lastNormalizeMeta,
   normalizeAndCloneConvexValue,
+  normalizeValueWithFlags,
   substituteCommitTs,
 } from "../engine/values.js";
 import {
   ACTION_OVERRIDE_BITS,
   AuthFake,
   DEFAULT_REQUEST_OPTIONS,
+  EMPTY_GLOBAL_OVERRIDES,
   NestedLock,
   ROOT_COMPONENT_PATH,
   TX_OVERRIDE_BITS,
@@ -104,6 +105,7 @@ import {
   runWithProfileSession,
   virtualNow,
   type ComponentInfo,
+  type ConvexFrame,
   type ConvexGlobal,
   type DeploymentJwks,
   type DeploymentJwtKey,
@@ -155,34 +157,20 @@ const ASYNC_DISPOSE_SYMBOL: typeof Symbol.asyncDispose =
     .asyncDispose ??
   (Symbol.for("Symbol.asyncDispose") as unknown as typeof Symbol.asyncDispose);
 
-const accessorToGlobal = new WeakMap<object, ConvexGlobal>();
+const DEFAULT_AUTH_FAKE = new AuthFake();
+const ACCESSOR_GLOBAL_SYMBOL = Symbol("convex-sim.accessorGlobal");
 
-type InternalHooks = FastRuntimeHooks & {
-  query: (fnOrRef: any, args?: any) => Promise<any>;
-  mutation: (fnOrRef: any, args?: any) => Promise<any>;
-  action: (fnOrRef: any, args?: any) => Promise<any>;
-  run: <T>(handler: (ctx: any) => Promise<T>) => Promise<T>;
-  fun: (functionPath: FunctionPath, args: any) => Promise<any>;
-  fetch: (path: string, init?: RequestInit) => Promise<Response>;
-  executeOccCandidate: (
-    candidate: RaceCandidate<any>,
-    layer: TransactionLayer,
-  ) => Promise<unknown>;
-};
-
-const globalMakeHooks = new WeakMap<
-  ConvexGlobal,
-  (auth: AuthFake, requestOptions: RequestOptions) => InternalHooks
->();
-
-function getGlobalForAccessor(t: object): ConvexGlobal {
-  const g = accessorToGlobal.get(t);
-  if (!g) {
-    throw new Error(
-      "Expected a convexTest instance or derived accessor created by convexTest() / defineTestApp().",
-    );
+function getGlobalForAccessor(t: object): ConvexGlobalImpl {
+  if (
+    t !== null &&
+    typeof t === "object" &&
+    rawHasOwn.call(t, ACCESSOR_GLOBAL_SYMBOL)
+  ) {
+    return (t as Record<symbol, ConvexGlobalImpl>)[ACCESSOR_GLOBAL_SYMBOL]!;
   }
-  return g;
+  throw new Error(
+    "Expected a convexTest instance or derived accessor created by convexTest() / defineTestApp().",
+  );
 }
 
 let nextRequestId = 0;
@@ -217,15 +205,58 @@ function deserializeConvexErrorData(thrown: unknown): unknown {
   return thrown;
 }
 
-function captureArgs(args: any, mode: NormalizeMode): any {
+interface CapturedArgs {
+  readonly value: any;
+  readonly normalized: boolean;
+  readonly knownNoPending: boolean;
+  readonly hasError?: boolean;
+  readonly error?: unknown;
+}
+
+function captureArgsWithFlags(args: any): CapturedArgs {
+  if (args === undefined) {
+    return { value: {}, normalized: true, knownNoPending: true };
+  }
   if (!isSimpleObject(args)) {
-    return args;
+    return { value: args, normalized: false, knownNoPending: false };
   }
   try {
-    return normalizeAndCloneConvexValue(args, mode);
-  } catch {
-    return args;
+    const res = normalizeValueWithFlags(args, "nestedArgs");
+    return {
+      value: res.value,
+      normalized: true,
+      knownNoPending: !res.hadPending,
+    };
+  } catch (err) {
+    return {
+      value: args,
+      normalized: false,
+      knownNoPending: false,
+      hasError: true,
+      error: err,
+    };
   }
+}
+
+function addDirtyDb(layer: TransactionLayer, db: PersistentDatabase): void {
+  if (layer.dirtyDb0 === null) {
+    layer.dirtyDb0 = db;
+    return;
+  }
+  if (layer.dirtyDb0 === db) {
+    return;
+  }
+  if (layer.dirtyDbsExtra === null) {
+    layer.dirtyDbsExtra = new Set();
+  }
+  layer.dirtyDbsExtra.add(db);
+}
+
+function hasDirtyDb(layer: TransactionLayer, db: PersistentDatabase): boolean {
+  return (
+    layer.dirtyDb0 === db ||
+    (layer.dirtyDbsExtra !== null && layer.dirtyDbsExtra.has(db))
+  );
 }
 
 function normalizeThrownError(thrown: unknown): unknown {
@@ -288,7 +319,7 @@ export class TransactionManager {
   private _udfTime: number | null = null;
   private _filesRead: Set<string> | null = null;
   private _layers: TransactionLayer[] = [];
-  private _componentLayerDepth = new Map<PersistentDatabase, number>();
+  private _componentLayerDepth: Map<PersistentDatabase, number> | null = null;
   private _stashedWrites: Map<PersistentDatabase, TxFrame[]> | null = null;
   private _stashedAtDepth = 0;
   private _occMode = false;
@@ -354,9 +385,9 @@ export class TransactionManager {
       Number((this._lastCommitTs + 999_999n) / 1_000_000n),
     );
     this._metricsTracker = new TransactionMetricsTracker(this._limitsConfig);
-    this._filesRead = new Set();
-    this._layers = [];
-    this._componentLayerDepth = new Map();
+    this._filesRead = null;
+    this._layers.length = 0;
+    this._componentLayerDepth = null;
     this._stashedWrites = null;
     this._stashedAtDepth = 0;
   }
@@ -376,7 +407,8 @@ export class TransactionManager {
       lock,
       active: true,
       readOnly,
-      dirtyComponents: new Set(),
+      dirtyDb0: null,
+      dirtyDbsExtra: null,
     };
     lock.layer = layer;
     this._layers.push(layer);
@@ -402,13 +434,18 @@ export class TransactionManager {
         "Cannot perform writes while a stale snapshot query is active.",
       );
     }
-    let cur = this._componentLayerDepth.get(db) ?? 0;
+    let depthMap = this._componentLayerDepth;
+    if (depthMap === null) {
+      depthMap = new Map();
+      this._componentLayerDepth = depthMap;
+    }
+    let cur = depthMap.get(db) ?? 0;
     while (cur < targetDepth) {
       db.startTransaction(recordOcc);
-      this._layers[cur]!.dirtyComponents.add(db);
+      addDirtyDb(this._layers[cur]!, db);
       cur += 1;
     }
-    this._componentLayerDepth.set(db, targetDepth);
+    depthMap.set(db, targetDepth);
   }
 
   async beginLayer(
@@ -571,8 +608,11 @@ export class TransactionManager {
   }
 
   getFilesRead(): Set<string> {
-    if (this._filesRead === null) {
+    if (!this._locked) {
       throw new Error("Transaction not started");
+    }
+    if (this._filesRead === null) {
+      this._filesRead = new Set();
     }
     return this._filesRead;
   }
@@ -615,11 +655,15 @@ export class TransactionManager {
   }
 
   private _decrementComponentDepth(db: PersistentDatabase): void {
-    const cur = (this._componentLayerDepth.get(db) ?? 1) - 1;
+    const depthMap = this._componentLayerDepth;
+    if (depthMap === null) {
+      return;
+    }
+    const cur = (depthMap.get(db) ?? 1) - 1;
     if (cur <= 0) {
-      this._componentLayerDepth.delete(db);
+      depthMap.delete(db);
     } else {
-      this._componentLayerDepth.set(db, cur);
+      depthMap.set(db, cur);
     }
   }
 
@@ -628,11 +672,20 @@ export class TransactionManager {
     if (popped === undefined) return;
     popped.active = false;
     popped.lock.transactionActive = false;
-    for (const db of popped.dirtyComponents) {
-      if (db.hasActiveTransaction) {
-        db.rollbackWrites();
+    if (popped.dirtyDb0 !== null) {
+      const db0 = popped.dirtyDb0;
+      if (db0.hasActiveTransaction) {
+        db0.rollbackWrites();
       }
-      this._decrementComponentDepth(db);
+      this._decrementComponentDepth(db0);
+      if (popped.dirtyDbsExtra !== null) {
+        for (const db of popped.dirtyDbsExtra) {
+          if (db.hasActiveTransaction) {
+            db.rollbackWrites();
+          }
+          this._decrementComponentDepth(db);
+        }
+      }
     }
     this._metricsTracker?.rollback();
     (this._convexGlobal.scheduler as Scheduler).rollback();
@@ -654,7 +707,11 @@ export class TransactionManager {
   }
 
   private _recordProfileMetrics(): void {
-    const profileSession = getCurrentFrame()?.profileSession;
+    const frame = getCurrentFrame();
+    const profileSession =
+      frame !== undefined && frame.convexGlobal === this._convexGlobal
+        ? frame.profileSession
+        : undefined;
     if (profileSession !== undefined && this._metricsTracker !== null) {
       profileSession.metrics = addMetrics(
         profileSession.metrics,
@@ -680,9 +737,16 @@ export class TransactionManager {
         this._layers.pop();
         layer.active = false;
         layer.lock.transactionActive = false;
-        for (const db of layer.dirtyComponents) {
-          db.commit(commitTs);
-          this._decrementComponentDepth(db);
+        if (layer.dirtyDb0 !== null) {
+          const db0 = layer.dirtyDb0;
+          db0.commit(commitTs);
+          this._decrementComponentDepth(db0);
+          if (layer.dirtyDbsExtra !== null) {
+            for (const db of layer.dirtyDbsExtra) {
+              db.commit(commitTs);
+              this._decrementComponentDepth(db);
+            }
+          }
         }
         this._metricsTracker?.commit();
         (this._convexGlobal.scheduler as Scheduler).commit(false);
@@ -706,9 +770,16 @@ export class TransactionManager {
     this._layers.pop();
     layer.active = false;
     layer.lock.transactionActive = false;
-    for (const db of layer.dirtyComponents) {
-      db.commit(null);
-      this._decrementComponentDepth(db);
+    if (layer.dirtyDb0 !== null) {
+      const db0 = layer.dirtyDb0;
+      db0.commit(null);
+      this._decrementComponentDepth(db0);
+      if (layer.dirtyDbsExtra !== null) {
+        for (const db of layer.dirtyDbsExtra) {
+          db.commit(null);
+          this._decrementComponentDepth(db);
+        }
+      }
     }
     this._metricsTracker?.commit();
     (this._convexGlobal.scheduler as Scheduler).commit(true);
@@ -779,7 +850,7 @@ export class TransactionManager {
         if (intervals.length > 0) {
           readIntervalsByComponent.set(path, intervals);
         }
-        if (layer.dirtyComponents.has(db)) {
+        if (hasDirtyDb(layer, db)) {
           const delta = db.extractAndRollbackTopLayer();
           if (
             delta.writes.size > 0 ||
@@ -788,7 +859,7 @@ export class TransactionManager {
           ) {
             deltasByComponent.set(path, delta);
           }
-          this._componentLayerDepth.delete(db);
+          this._componentLayerDepth?.delete(db);
         }
       }
       const { jobs: stagedJobs, cancels: stagedCancels } = (
@@ -833,8 +904,8 @@ export class TransactionManager {
     this._udfTime = null;
     this._metricsTracker = null;
     this._filesRead = null;
-    this._layers = [];
-    this._componentLayerDepth.clear();
+    this._layers.length = 0;
+    this._componentLayerDepth = null;
     this._stashedWrites = null;
     this._stashedAtDepth = 0;
     if (releaseLock && !this._exclusiveHeld) {
@@ -850,8 +921,10 @@ export class TransactionManager {
       return null;
     }
     const stashed = new Map<PersistentDatabase, TxFrame[]>();
-    for (const db of this._componentLayerDepth.keys()) {
-      stashed.set(db, db.stashWrites());
+    if (this._componentLayerDepth !== null) {
+      for (const db of this._componentLayerDepth.keys()) {
+        stashed.set(db, db.stashWrites());
+      }
     }
     this._stashedWrites = stashed;
     this._stashedAtDepth = layer.depth;
@@ -1046,10 +1119,10 @@ async function resolveFunction(
   const exportName =
     maybeExportName === undefined ? "default" : maybeExportName;
 
-  const mod = await getComponentInfoFrom(
-    convexGlobal,
-    functionPath.componentPath,
-  ).modules(modulePath!);
+  const info = getComponentInfoFrom(convexGlobal, functionPath.componentPath);
+  const mod = await runWithConvexGlobal(convexGlobal, () =>
+    info.modules(modulePath!),
+  );
 
   const func = mod[exportName];
   if (func === undefined) {
@@ -1132,10 +1205,24 @@ interface InternalWorldSnapshot {
   readonly deploymentJwtKey: Promise<DeploymentJwtKey> | null;
 }
 
-const worldSnapshotInternals = new WeakMap<
-  WorldSnapshot<any>,
-  InternalWorldSnapshot
->();
+class WorldSnapshotImpl<DataModel extends GenericDataModel>
+  implements WorldSnapshot<DataModel>
+{
+  #internal: InternalWorldSnapshot;
+  readonly fork: (options?: ForkOptions) => TestConvexSimRoot<DataModel>;
+
+  constructor(internal: InternalWorldSnapshot) {
+    this.#internal = internal;
+    this.fork = (options?: ForkOptions): TestConvexSimRoot<DataModel> =>
+      forkFromInternalSnapshot<DataModel>(this.#internal, options);
+  }
+
+  static getInternal(snap: unknown): InternalWorldSnapshot | undefined {
+    return snap !== null && typeof snap === "object" && #internal in snap
+      ? (snap as WorldSnapshotImpl<any>).#internal
+      : undefined;
+  }
+}
 
 export interface WorldSnapshot<
   DataModel extends GenericDataModel = GenericDataModel,
@@ -1154,6 +1241,15 @@ export type RaceCandidate<
       ),
       Record<string, any>?,
     ];
+
+type CapturedRaceCandidate<DataModel extends GenericDataModel = GenericDataModel> =
+  | ((ctx: GenericMutationCtx<DataModel>) => Promise<any>)
+  | {
+      readonly ref:
+        | FunctionReference<"mutation", any>
+        | FunctionReference_future<"mutation", any>;
+      readonly capturedArgs: CapturedArgs;
+    };
 
 export interface RaceOptions {
   order?: "declared" | "both";
@@ -1411,425 +1507,245 @@ export type TestConvexSimRoot<DataModel extends GenericDataModel> =
 export type TestConvexSim<SchemaDef extends SchemaDefinition<any, boolean>> =
   TestConvex<SchemaDef>;
 
-function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
-  convexGlobal: ConvexGlobal,
-): TestConvexSimRoot<DataModel> {
-  const tm = convexGlobal.transactionManager as TransactionManager;
-  const scheduler = convexGlobal.scheduler as Scheduler;
+class RuntimeHooks implements FastRuntimeHooks {
+  readonly _global: ConvexGlobalImpl;
+  readonly _tm: TransactionManager;
+  readonly _scheduler: Scheduler;
+  readonly _auth: AuthFake;
+  readonly _requestOptions: RequestOptions;
 
-  function makeHooks(
+  constructor(
+    convexGlobal: ConvexGlobalImpl,
     auth: AuthFake,
     requestOptions: RequestOptions,
-  ): InternalHooks {
-    function freshRequestMetadata(): RequestMetadataFake {
-      return {
-        ip: requestOptions.ip,
-        userAgent: requestOptions.userAgent,
-        requestId: newRequestId(),
-        scheduledFunctionId: null,
-        authToken: auth.token,
-      };
-    }
+  ) {
+    this._global = convexGlobal;
+    this._tm = convexGlobal.transactionManager;
+    this._scheduler = convexGlobal.scheduler;
+    this._auth = auth;
+    this._requestOptions = requestOptions;
+  }
 
-    function authForComponent(
-      componentPath: string,
-      fromTopLevel: boolean,
-    ): AuthFake {
-      if (fromTopLevel) {
-        return auth;
-      }
-      const frame = getCurrentFrame();
-      const execCtx = frame?.execCtx;
-      const isCrossComponent =
-        execCtx !== undefined && componentPath !== execCtx.componentPath;
-      return isCrossComponent ? new AuthFake() : (frame?.auth ?? auth);
-    }
+  private _freshRequestMetadata(): RequestMetadataFake {
+    return {
+      ip: this._requestOptions.ip,
+      userAgent: this._requestOptions.userAgent,
+      requestId: newRequestId(),
+      scheduledFunctionId: null,
+      authToken: this._auth.token,
+    };
+  }
 
-    function requestMetadataForExecution(
-      fromTopLevel: boolean,
-    ): RequestMetadataFake {
-      if (fromTopLevel) {
-        return freshRequestMetadata();
-      }
-      return getCurrentFrame()?.reqMeta ?? freshRequestMetadata();
-    }
+  private _currentSameGlobalFrame(): ConvexFrame | undefined {
+    const frame = getCurrentFrame();
+    return frame !== undefined && frame.convexGlobal === this._global
+      ? frame
+      : undefined;
+  }
 
-    function assertNotDisposed(): void {
-      if (convexGlobal._disposed) {
-        throw new Error(
-          "Cannot execute functions on a disposed convexTest instance.",
-        );
-      }
+  private _authForComponent(
+    componentPath: string,
+    fromTopLevel: boolean,
+  ): AuthFake {
+    if (fromTopLevel) {
+      return this._auth;
     }
+    const frame = this._currentSameGlobalFrame();
+    const execCtx = frame?.execCtx;
+    const isCrossComponent =
+      execCtx !== undefined
+        ? componentPath !== execCtx.componentPath
+        : componentPath !== ROOT_COMPONENT_PATH;
+    return isCrossComponent ? DEFAULT_AUTH_FAKE : (frame?.auth ?? this._auth);
+  }
 
-    async function withActiveParentLock<T>(
-      fn: (parentLayer: TransactionLayer | null) => Promise<T>,
-    ): Promise<T> {
-      const ownLock = findNestedLock(tm, false);
-      const frameUdfType = getCurrentFrame()?.execCtx?.udfType;
-      if (
-        ownLock !== null &&
-        !ownLock.transactionActive &&
-        (frameUdfType === "query" || frameUdfType === "mutation")
-      ) {
-        throw new Error("Parent transaction is no longer active.");
-      }
-      const parentLock =
-        ownLock !== null && ownLock.transactionActive ? ownLock : null;
+  private _requestMetadataForExecution(
+    fromTopLevel: boolean,
+  ): RequestMetadataFake {
+    if (fromTopLevel) {
+      return this._freshRequestMetadata();
+    }
+    return this._currentSameGlobalFrame()?.reqMeta ?? this._freshRequestMetadata();
+  }
+
+  private _assertNotDisposed(): void {
+    if (this._global._disposed) {
+      throw new Error(
+        "Cannot execute functions on a disposed convexTest instance.",
+      );
+    }
+  }
+
+  private async _withActiveParentLock<T>(
+    fn: (parentLayer: TransactionLayer | null) => Promise<T>,
+  ): Promise<T> {
+    const tm = this._tm;
+    const ownLock = findNestedLock(tm, false);
+    const frameUdfType = this._currentSameGlobalFrame()?.execCtx?.udfType;
+    if (
+      ownLock !== null &&
+      !ownLock.transactionActive &&
+      (frameUdfType === "query" || frameUdfType === "mutation")
+    ) {
+      throw new Error("Parent transaction is no longer active.");
+    }
+    const parentLock =
+      ownLock !== null && ownLock.transactionActive ? ownLock : null;
+    if (parentLock !== null) {
+      await parentLock.acquire();
+    }
+    try {
       if (parentLock !== null) {
-        await parentLock.acquire();
-      }
-      try {
-        if (parentLock !== null) {
-          if (!parentLock.transactionActive || parentLock.layer === undefined) {
-            throw new Error("Parent transaction is no longer active.");
-          }
-          tm.assertActiveLayer(parentLock.layer);
+        if (!parentLock.transactionActive || parentLock.layer === undefined) {
+          throw new Error("Parent transaction is no longer active.");
         }
-        return await fn(parentLock?.layer ?? null);
-      } finally {
-        parentLock?.release();
+        tm.assertActiveLayer(parentLock.layer);
       }
+      return await fn(parentLock?.layer ?? null);
+    } finally {
+      parentLock?.release();
     }
+  }
 
-    async function runTxWithHandler<T>(opts: {
-      kind: "query" | "mutation";
-      handler: (ctx: any, args: any) => T;
-      args: any;
-      functionPath: FunctionPath;
-      parentLayer: TransactionLayer | null;
-      transactionLimits?: Partial<TransactionMetrics>;
-      isInternal?: boolean;
-      validateResult?: (result: unknown) => void;
-      isRunCtx?: boolean;
-      fromTopLevel?: boolean;
-    }): Promise<T> {
-      assertNotDisposed();
-      const {
-        kind,
-        handler,
-        args,
-        functionPath,
-        parentLayer,
-        transactionLimits,
-        isInternal = false,
-        validateResult,
-        isRunCtx = false,
-        fromTopLevel = false,
-      } = opts;
-      const isNested = parentLayer !== null;
-      const authForChild = authForComponent(
-        functionPath.componentPath,
-        fromTopLevel,
-      );
-      const parentFrame = getCurrentFrame();
-      const parentCtx = fromTopLevel ? undefined : parentFrame?.execCtx;
-      const childCtx: ExecutionContext = {
-        componentPath: functionPath.componentPath,
-        udfPath: functionPath.udfPath,
-        udfType: kind,
-        depth: parentCtx ? parentCtx.depth + 1 : 0,
-        ...(kind === "query"
-          ? { pagination: (isNested && parentCtx?.pagination) || { calls: 0 } }
-          : undefined),
-      };
-      const reqMeta = requestMetadataForExecution(fromTopLevel);
-      const db = getComponentInfoFrom(
-        convexGlobal,
-        functionPath.componentPath,
-      ).db;
-
-      const layer = await tm.beginLayer(
-        parentLayer,
-        parentFrame?.nestedTx,
-        transactionLimits,
-        kind === "mutation",
-      );
-      let useSyscallCtx = false;
-      let committed = false;
-      try {
-        const txTime = tm.getTime();
-        useSyscallCtx = checkConvexProxyForUdf();
-        const normalizedArgs = normalizeAndCloneConvexValue(
-          parseArgs(args),
-          isNested ? "nestedArgs" : "args",
-        );
-        const frameOpts = {
-          convexGlobal,
-          nestedTx: layer.lock,
-          execCtx: childCtx,
-          reqMeta,
-          auth: authForChild,
-          globalOverrides: createTransactionGlobalOverrides(),
-          knownOverrideBits: TX_OVERRIDE_BITS,
-          txTime,
-          isNested,
-        };
-        let rawResult: unknown;
-        if (useSyscallCtx) {
-          if (kind === "query") {
-            const q = (isInternal ? internalQueryGeneric : queryGeneric)({
-              handler: (ctx: any, a: any) => handler(ctx, a),
-            }) as unknown as {
-              invokeQuery: (argsStr: string) => Promise<string>;
-            };
-            const rawJson = await runInUdfFrame(frameOpts, () =>
-              q.invokeQuery(JSON.stringify(convexToJson([normalizedArgs]))),
-            );
-            rawResult = jsonToConvex(JSON.parse(rawJson));
-          } else {
-            let capturedStorage: unknown;
-            if (isRunCtx) {
-              const probeAction = actionGeneric({
-                handler: (actionCtx: any) => {
-                  capturedStorage = actionCtx.storage;
-                  return null;
-                },
-              }) as unknown as {
-                invokeAction: (
-                  requestId: string,
-                  argsStr: string,
-                ) => Promise<string>;
-              };
-              await probeAction.invokeAction(reqMeta.requestId, "[{}]");
-            }
-            const m = (isInternal ? internalMutationGeneric : mutationGeneric)({
-              handler: (ctx: any, a: any) =>
-                handler(
-                  capturedStorage !== undefined
-                    ? { ...ctx, storage: capturedStorage }
-                    : ctx,
-                  a,
-                ),
-            }) as unknown as {
-              invokeMutation: (argsStr: string) => Promise<string>;
-            };
-            const rawJson = await runInUdfFrame(frameOpts, () =>
-              m.invokeMutation(JSON.stringify(convexToJson([normalizedArgs]))),
-            );
-            rawResult = jsonToConvex(JSON.parse(rawJson));
-          }
-        } else {
-          const ctx =
-            kind === "query"
-              ? createFastQueryCtx({
-                  db,
-                  auth: authForChild,
-                  execCtx: childCtx,
-                  visibility: isInternal ? "internal" : "public",
-                  hooks,
-                  layer,
-                })
-              : createFastMutationCtx({
-                  convexGlobal,
-                  db,
-                  auth: authForChild,
-                  execCtx: childCtx,
-                  reqMeta,
-                  visibility: isRunCtx
-                    ? "public"
-                    : isInternal
-                      ? "internal"
-                      : "public",
-                  hooks,
-                  layer,
-                  trackFileMetrics: !isRunCtx,
-                });
-          rawResult = await runInUdfFrame(frameOpts, () =>
-            handler(ctx, normalizedArgs),
-          );
-        }
-        validateNotQueryReturn(rawResult);
-        const definedResult = rawResult === undefined ? null : rawResult;
-        const normalizedResult = normalizeAndCloneConvexValue(
-          definedResult,
-          kind === "mutation"
-            ? "nestedReturn"
-            : isNested
-              ? "nestedReturn"
-              : "return",
-        );
-        validateResult?.(normalizedResult);
-
-        if (kind === "mutation") {
-          const commitTs = tm.commitLayer(layer);
-          committed = true;
-          return (
-            commitTs === null
-              ? normalizedResult
-              : substituteCommitTs(normalizedResult, commitTs)
-          ) as T;
-        }
-        return normalizedResult as T;
-      } catch (e) {
-        throw useSyscallCtx
-          ? deserializeConvexErrorData(e)
-          : normalizeThrownError(e);
-      } finally {
-        if (!committed) {
-          tm.rollbackLayer(layer);
-        }
-      }
-    }
-
-    async function runActionWithHandler<T>(
-      handler: (ctx: any, args: any) => T,
-      args: any,
-      functionPath: FunctionPath,
+  private async _runTxWithHandler<T>(opts: {
+    kind: "query" | "mutation";
+    handler: (ctx: any, args: any) => T;
+    args: any;
+    argsNormalized?: boolean;
+    argsKnownNoPending?: boolean;
+    argsHasError?: boolean;
+    argsError?: unknown;
+    functionPath: FunctionPath;
+    parentLayer: TransactionLayer | null;
+    transactionLimits?: Partial<TransactionMetrics>;
+    isInternal?: boolean;
+    returnsValidator?: ValidatorJSON | null;
+    isRunCtx?: boolean;
+    fromTopLevel?: boolean;
+  }): Promise<T> {
+    this._assertNotDisposed();
+    const convexGlobal = this._global;
+    const tm = this._tm;
+    const {
+      kind,
+      handler,
+      args,
+      argsNormalized = false,
+      argsKnownNoPending = true,
+      argsHasError = false,
+      argsError,
+      functionPath,
+      parentLayer,
+      transactionLimits,
       isInternal = false,
-      validateResult?: (result: unknown) => void,
+      returnsValidator = null,
+      isRunCtx = false,
       fromTopLevel = false,
-    ): Promise<T> {
-      assertNotDisposed();
-      const authForChild = authForComponent(
-        functionPath.componentPath,
-        fromTopLevel,
-      );
-      const parentFrame = getCurrentFrame();
-      const parentCtx = fromTopLevel ? undefined : parentFrame?.execCtx;
-      const childCtx: ExecutionContext = {
-        componentPath: functionPath.componentPath,
-        udfPath: functionPath.udfPath,
-        udfType: "action",
-        depth: parentCtx ? parentCtx.depth + 1 : 0,
-      };
-      const reqMeta = requestMetadataForExecution(fromTopLevel);
-      const db = getComponentInfoFrom(
-        convexGlobal,
-        functionPath.componentPath,
-      ).db;
+    } = opts;
+    const isNested = parentLayer !== null;
+    const authForChild = this._authForComponent(
+      functionPath.componentPath,
+      fromTopLevel,
+    );
+    const parentFrame = getCurrentFrame();
+    const sameGlobalFrame = this._currentSameGlobalFrame();
+    const parentCtx = fromTopLevel ? undefined : sameGlobalFrame?.execCtx;
+    const childCtx: ExecutionContext =
+      kind === "query"
+        ? {
+            componentPath: functionPath.componentPath,
+            udfPath: functionPath.udfPath,
+            udfType: "query",
+            depth: parentCtx ? parentCtx.depth + 1 : 0,
+            pagination: (isNested && parentCtx?.pagination) || { calls: 0 },
+          }
+        : {
+            componentPath: functionPath.componentPath,
+            udfPath: functionPath.udfPath,
+            udfType: "mutation",
+            depth: parentCtx ? parentCtx.depth + 1 : 0,
+          };
+    const reqMeta = this._requestMetadataForExecution(fromTopLevel);
+    const db = getComponentInfoFrom(
+      convexGlobal,
+      functionPath.componentPath,
+    ).db;
 
-      const useSyscallCtx = checkConvexProxyForUdf();
+    const layer = await tm.beginLayer(
+      parentLayer,
+      parentFrame?.nestedTx,
+      transactionLimits,
+      kind === "mutation",
+    );
+    let useSyscallCtx = false;
+    let committed = false;
+    try {
+      const txTime = tm.getTime();
+      useSyscallCtx = checkConvexProxyForUdf();
+      if (argsHasError) {
+        throw argsError;
+      }
+      const normalizedArgs = argsNormalized
+        ? args
+        : normalizeAndCloneConvexValue(
+            parseArgs(args),
+            isNested ? "nestedArgs" : "args",
+          );
+      if (argsNormalized && !argsKnownNoPending && !isNested) {
+        throw new Error(
+          "Invalid arguments: an unresolved placeholder value can only be passed to a query or mutation called from a mutation.",
+        );
+      }
       const frameOpts = {
         convexGlobal,
-        nestedTx: parentFrame?.nestedTx,
+        nestedTx: layer.lock,
         execCtx: childCtx,
         reqMeta,
         auth: authForChild,
-        globalOverrides: createActionGlobalOverrides(),
-        knownOverrideBits: ACTION_OVERRIDE_BITS,
-        txTime: undefined,
-        isNested: false,
+        globalOverrides: createTransactionGlobalOverrides(),
+        overridesShared: true,
+        knownOverrideBits: TX_OVERRIDE_BITS,
+        txTime,
+        isNested,
       };
-      try {
-        const normalizedArgs = normalizeAndCloneConvexValue(
-          parseArgs(args),
-          "actionArgs",
-        );
-        let rawResult: unknown;
-        if (useSyscallCtx) {
-          const a = (isInternal ? internalActionGeneric : actionGeneric)({
-            handler: (ctx: any, innerArgs: any) => handler(ctx, innerArgs),
+      let rawResult: unknown;
+      if (useSyscallCtx) {
+        if (kind === "query") {
+          const q = (isInternal ? internalQueryGeneric : queryGeneric)({
+            handler: (ctx: any, a: any) => handler(ctx, a),
           }) as unknown as {
-            invokeAction: (
-              requestId: string,
-              argsStr: string,
-            ) => Promise<string>;
+            invokeQuery: (argsStr: string) => Promise<string>;
           };
           const rawJson = await runInUdfFrame(frameOpts, () =>
-            a.invokeAction(
-              reqMeta.requestId,
-              JSON.stringify(convexToJson([normalizedArgs])),
-            ),
+            q.invokeQuery(JSON.stringify(convexToJson([normalizedArgs]))),
           );
           rawResult = jsonToConvex(JSON.parse(rawJson));
         } else {
-          const actionCtx = createFastActionCtx({
-            convexGlobal,
-            db,
-            auth: authForChild,
-            execCtx: childCtx,
-            reqMeta,
-            visibility: isInternal ? "internal" : "public",
-            hooks,
-          });
-          rawResult = await runInUdfFrame(frameOpts, () =>
-            handler(actionCtx, normalizedArgs),
-          );
-        }
-        const definedResult = rawResult === undefined ? null : rawResult;
-        const normalizedResult = normalizeAndCloneConvexValue(
-          definedResult,
-          "return",
-        );
-        validateResult?.(normalizedResult);
-        return normalizedResult as T;
-      } catch (e) {
-        throw useSyscallCtx
-          ? deserializeConvexErrorData(e)
-          : normalizeThrownError(e);
-      }
-    }
-
-    async function executeOccCandidate(
-      candidate: RaceCandidate<any>,
-      layer: TransactionLayer,
-    ): Promise<unknown> {
-      assertNotDisposed();
-      let handler: (ctx: any, args: any) => any;
-      let argsObj: Record<string, Value> = {};
-      let functionPath: FunctionPath = {
-        componentPath: ROOT_COMPONENT_PATH,
-        udfPath: "inline",
-      };
-      let isInternal = false;
-      let returnsValidator: ValidatorJSON | null = null;
-
-      if (typeof candidate === "function") {
-        handler = candidate;
-      } else {
-        const [ref, maybeArgs] = candidate;
-        functionPath = getFunctionPathFromReference(ref, ROOT_COMPONENT_PATH);
-        const resolved = await resolveFunction(
-          convexGlobal,
-          functionPath,
-          "mutation",
-        );
-        argsObj = parseArgs(maybeArgs);
-        validateFunctionArgs(
-          resolved.args,
-          argsObj,
-          resolved.functionPath.udfPath,
-          false,
-        );
-        handler = resolved.handler;
-        isInternal = resolved.isInternal;
-        returnsValidator = resolved.returns;
-      }
-
-      const authForChild = authForComponent(functionPath.componentPath, true);
-      const childCtx: ExecutionContext = {
-        componentPath: functionPath.componentPath,
-        udfPath: functionPath.udfPath,
-        udfType: "mutation",
-        depth: 0,
-      };
-      const reqMeta = requestMetadataForExecution(true);
-      const db = getComponentInfoFrom(
-        convexGlobal,
-        functionPath.componentPath,
-      ).db;
-
-      let useSyscallCtx = false;
-      try {
-        const txTime = tm.getTime();
-        useSyscallCtx = checkConvexProxyForUdf();
-        const normalizedArgs = normalizeAndCloneConvexValue(argsObj, "args");
-        const frameOpts = {
-          convexGlobal,
-          nestedTx: layer.lock,
-          execCtx: childCtx,
-          reqMeta,
-          auth: authForChild,
-          globalOverrides: createTransactionGlobalOverrides(),
-          knownOverrideBits: TX_OVERRIDE_BITS,
-          txTime,
-          isNested: false,
-        };
-        let rawResult: unknown;
-        if (useSyscallCtx) {
+          let capturedStorage: unknown;
+          if (isRunCtx) {
+            const probeAction = actionGeneric({
+              handler: (actionCtx: any) => {
+                capturedStorage = actionCtx.storage;
+                return null;
+              },
+            }) as unknown as {
+              invokeAction: (
+                requestId: string,
+                argsStr: string,
+              ) => Promise<string>;
+            };
+            await runWithConvexGlobal(convexGlobal, () =>
+              probeAction.invokeAction(reqMeta.requestId, "[{}]"),
+            );
+          }
           const m = (isInternal ? internalMutationGeneric : mutationGeneric)({
-            handler: (ctx: any, a: any) => handler(ctx, a),
+            handler: (ctx: any, a: any) =>
+              handler(
+                capturedStorage !== undefined
+                  ? { ...ctx, storage: capturedStorage }
+                  : ctx,
+                a,
+              ),
           }) as unknown as {
             invokeMutation: (argsStr: string) => Promise<string>;
           };
@@ -1837,706 +1753,1246 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
             m.invokeMutation(JSON.stringify(convexToJson([normalizedArgs]))),
           );
           rawResult = jsonToConvex(JSON.parse(rawJson));
-        } else {
-          const mutCtx = createFastMutationCtx({
-            convexGlobal,
-            db,
-            auth: authForChild,
-            execCtx: childCtx,
-            reqMeta,
-            visibility: isInternal ? "internal" : "public",
-            hooks,
-            layer,
-          });
-          rawResult = await runInUdfFrame(frameOpts, () =>
-            handler(mutCtx, normalizedArgs),
-          );
         }
-        validateNotQueryReturn(rawResult);
-        const definedResult = rawResult === undefined ? null : rawResult;
-        const normalizedResult = normalizeAndCloneConvexValue(
-          definedResult,
-          "nestedReturn",
+      } else {
+        const ctx =
+          kind === "query"
+            ? createFastQueryCtx({
+                db,
+                auth: authForChild,
+                execCtx: childCtx,
+                visibility: isInternal ? "internal" : "public",
+                hooks: this,
+                layer,
+              })
+            : createFastMutationCtx({
+                convexGlobal,
+                db,
+                auth: authForChild,
+                execCtx: childCtx,
+                reqMeta,
+                visibility: isRunCtx
+                  ? "public"
+                  : isInternal
+                    ? "internal"
+                    : "public",
+                hooks: this,
+                layer,
+                trackFileMetrics: !isRunCtx,
+              });
+        rawResult = await runInUdfFrame(frameOpts, () =>
+          handler(ctx, normalizedArgs),
         );
-        if (returnsValidator !== null) {
-          validateFunctionReturn(
-            returnsValidator,
-            normalizedResult,
-            "mutation",
-            functionPath.udfPath,
-          );
-        }
-        return normalizedResult;
-      } catch (e) {
-        throw useSyscallCtx
-          ? deserializeConvexErrorData(e)
-          : normalizeThrownError(e);
+      }
+      validateNotQueryReturn(rawResult);
+      const definedResult = rawResult === undefined ? null : rawResult;
+      const normResult = normalizeValueWithFlags(
+        definedResult,
+        kind === "mutation"
+          ? "nestedReturn"
+          : isNested
+            ? "nestedReturn"
+            : "return",
+      );
+      const normalizedResult = normResult.value;
+      if (returnsValidator !== null) {
+        validateFunctionReturn(
+          returnsValidator,
+          normalizedResult,
+          kind,
+          functionPath.udfPath,
+          !normResult.hadPending,
+          true,
+        );
+      }
+
+      if (kind === "mutation") {
+        const commitTs = tm.commitLayer(layer);
+        committed = true;
+        return (
+          commitTs === null || !normResult.hadPending
+            ? normalizedResult
+            : substituteCommitTs(normalizedResult, commitTs)
+        ) as T;
+      }
+      return normalizedResult as T;
+    } catch (e) {
+      throw useSyscallCtx
+        ? deserializeConvexErrorData(e)
+        : normalizeThrownError(e);
+    } finally {
+      if (!committed) {
+        tm.rollbackLayer(layer);
       }
     }
+  }
 
-    function cancelScheduledJob(
-      db: PersistentDatabase,
-      id: DocumentId,
-      layer?: TransactionLayer,
-    ): void {
-      const job = db.get("_scheduled_functions", id) as
-        | ScheduledFunctionDoc
-        | null;
-      if (job === null) {
-        throw new Error(`Patch on non-existent document with ID "${id}"`);
-      }
-      const kind = job.state.kind;
-      if (kind === "success" || kind === "failed" || kind === "canceled") {
-        return;
-      }
-      tm.ensureComponentWritable(db, layer);
-      db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
-      scheduler.stageCancel(id);
-    }
+  private async _runActionWithHandler<T>(
+    handler: (ctx: any, args: any) => T,
+    args: any,
+    functionPath: FunctionPath,
+    isInternal = false,
+    returnsValidator: ValidatorJSON | null = null,
+    fromTopLevel = false,
+    argsNormalized = false,
+    argsKnownNoPending = true,
+  ): Promise<T> {
+    this._assertNotDisposed();
+    const convexGlobal = this._global;
+    const authForChild = this._authForComponent(
+      functionPath.componentPath,
+      fromTopLevel,
+    );
+    const parentFrame = getCurrentFrame();
+    const sameGlobalFrame = this._currentSameGlobalFrame();
+    const parentCtx = fromTopLevel ? undefined : sameGlobalFrame?.execCtx;
+    const childCtx: ExecutionContext = {
+      componentPath: functionPath.componentPath,
+      udfPath: functionPath.udfPath,
+      udfType: "action",
+      depth: parentCtx ? parentCtx.depth + 1 : 0,
+    };
+    const reqMeta = this._requestMetadataForExecution(fromTopLevel);
+    const db = getComponentInfoFrom(
+      convexGlobal,
+      functionPath.componentPath,
+    ).db;
 
-    const hooks: InternalHooks = {
-      getDb(componentPath = getCurrentComponentPath()): PersistentDatabase {
-        return getComponentInfoFrom(convexGlobal, componentPath).db;
-      },
-      getComponentInfo(componentPath: string): ComponentInfo {
-        return getComponentInfoFrom(convexGlobal, componentPath);
-      },
-      ensureComponentWritable(
-        db: PersistentDatabase,
-        layer?: TransactionLayer,
-      ): void {
-        tm.ensureComponentWritable(db, layer);
-      },
-      assertActiveLayer(layer?: TransactionLayer): void {
-        tm.assertActiveLayer(layer);
-      },
-      assertUsableLayer(layer?: TransactionLayer): TransactionLayer | undefined {
-        return tm.assertUsableLayer(layer);
-      },
-      acquireLayerTurn(layer?: TransactionLayer): Promise<() => void> {
-        return tm.acquireLayerTurn(layer);
-      },
-      runInLayer<T>(
-        layer: TransactionLayer | undefined,
-        op: () => T,
-      ): T | Promise<T> {
-        return tm.runInLayer(layer, op);
-      },
-      getActiveLayerForCurrentFrame(): TransactionLayer | null {
-        return tm.getActiveLayerForCurrentFrame();
-      },
-      getMetricsTracker(): TransactionMetricsTracker | null {
-        return tm.getMetricsTracker();
-      },
-      getFilesRead(): Set<string> {
-        return tm.getFilesRead();
-      },
-      getTxTime(): number {
-        return tm.getTime();
-      },
-      getSnapshotTs(): bigint {
-        return tm.getSnapshotTs();
-      },
-      getProfileOut(): QueryProfileEntry[] | undefined {
-        return getCurrentFrame()?.profileSession?.queries;
-      },
-      async runInComponent<T>(
-        componentPath: string,
-        fn: (ctx: any) => Promise<T>,
-        fromTopLevel = false,
-      ): Promise<T> {
-        return await withActiveParentLock((parentLayer) =>
-          runTxWithHandler({
-            kind: "mutation",
-            handler: fn,
-            args: {},
-            functionPath: { componentPath, udfPath: "custom" },
-            parentLayer,
-            isRunCtx: true,
-            fromTopLevel,
-          }),
-        );
-      },
-
-      async queryFromPath(
-        functionPath: FunctionPath,
-        args: any,
-        transactionLimits?: Partial<TransactionMetrics>,
-        fromTopLevel = false,
-      ): Promise<any> {
-        const ownLock = findNestedLock(tm, false);
-        const isNested = ownLock !== null && ownLock.transactionActive;
-        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
-        const capturedLimits = transactionLimits
-          ? { ...transactionLimits }
-          : undefined;
-        return await withActiveParentLock(async (parentLayer) => {
-          const resolved = await resolveFunction(
-            convexGlobal,
-            functionPath,
-            "query",
-          );
-          if (parentLayer !== null) {
-            tm.assertActiveLayer(parentLayer);
-          }
-          validateFunctionArgs(
-            resolved.args,
-            capturedArgs ?? {},
-            resolved.functionPath.udfPath,
-            parentLayer !== null,
-          );
-          return await runTxWithHandler({
-            kind: "query",
-            handler: resolved.handler,
-            args: capturedArgs,
-            functionPath: resolved.functionPath,
-            parentLayer,
-            transactionLimits: capturedLimits,
-            isInternal: resolved.isInternal,
-            validateResult: (result) =>
-              validateFunctionReturn(
-                resolved.returns,
-                result,
-                "query",
-                resolved.functionPath.udfPath,
-              ),
-            fromTopLevel,
-          });
-        });
-      },
-
-      async snapshotQueryFromPath(
-        functionPath: FunctionPath,
-        args: any,
-        transactionLimits?: Partial<TransactionMetrics>,
-      ): Promise<any> {
-        const capturedArgs = captureArgs(args, "nestedArgs");
-        const capturedLimits = transactionLimits
-          ? { ...transactionLimits }
-          : undefined;
-        return await withActiveParentLock(async (parentLayer) => {
-          if (parentLayer === null) {
-            throw new Error("Parent transaction is no longer active.");
-          }
-          let stashed: Map<PersistentDatabase, TxFrame[]> | null = null;
-          try {
-            const resolved = await resolveFunction(
-              convexGlobal,
-              functionPath,
-              "query",
-            );
-            tm.assertActiveLayer(parentLayer);
-            validateFunctionArgs(
-              resolved.args,
-              capturedArgs ?? {},
-              resolved.functionPath.udfPath,
-              true,
-            );
-            stashed = tm.stashWrites(parentLayer);
-            return await runTxWithHandler({
-              kind: "query",
-              handler: resolved.handler,
-              args: capturedArgs,
-              functionPath: resolved.functionPath,
-              parentLayer,
-              transactionLimits: capturedLimits,
-              isInternal: resolved.isInternal,
-              validateResult: (result) =>
-                validateFunctionReturn(
-                  resolved.returns,
-                  result,
-                  "query",
-                  resolved.functionPath.udfPath,
-                ),
-            });
-          } finally {
-            if (stashed !== null) {
-              tm.restoreWrites(stashed, parentLayer);
-            }
-          }
-        });
-      },
-
-      async mutationFromPath(
-        functionPath: FunctionPath,
-        args: any,
-        transactionLimits?: Partial<TransactionMetrics>,
-        fromTopLevel = false,
-      ): Promise<any> {
-        const ownLock = findNestedLock(tm, false);
-        const isNested = ownLock !== null && ownLock.transactionActive;
-        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
-        const capturedLimits = transactionLimits
-          ? { ...transactionLimits }
-          : undefined;
-        return await withActiveParentLock(async (parentLayer) => {
-          const resolved = await resolveFunction(
-            convexGlobal,
-            functionPath,
-            "mutation",
-          );
-          if (parentLayer !== null) {
-            tm.assertActiveLayer(parentLayer);
-          }
-          validateFunctionArgs(
-            resolved.args,
-            capturedArgs ?? {},
-            resolved.functionPath.udfPath,
-            parentLayer !== null,
-          );
-          return await runTxWithHandler({
-            kind: "mutation",
-            handler: resolved.handler,
-            args: capturedArgs,
-            functionPath: resolved.functionPath,
-            parentLayer,
-            transactionLimits: capturedLimits,
-            isInternal: resolved.isInternal,
-            validateResult: (result) =>
-              validateFunctionReturn(
-                resolved.returns,
-                result,
-                "mutation",
-                resolved.functionPath.udfPath,
-              ),
-            fromTopLevel,
-          });
-        });
-      },
-
-      async actionFromPath(
-        functionPath: FunctionPath,
-        args: any,
-        fromTopLevel = false,
-      ): Promise<any> {
-        const capturedArgs = captureArgs(args, "actionArgs");
-        const resolved = await resolveFunction(
-          convexGlobal,
-          functionPath,
-          "action",
-        );
-        validateFunctionArgs(
-          resolved.args,
-          capturedArgs ?? {},
-          resolved.functionPath.udfPath,
-          false,
-        );
-        return await runActionWithHandler(
-          resolved.handler,
-          capturedArgs,
-          resolved.functionPath,
-          resolved.isInternal,
-          (result) =>
-            validateFunctionReturn(
-              resolved.returns,
-              result,
-              "action",
-              resolved.functionPath.udfPath,
-            ),
-          fromTopLevel,
-        );
-      },
-
-      scheduleJobInTx(
-        db: PersistentDatabase,
-        componentPath: string,
-        functionPath: FunctionPath,
-        parsedArgs: Value,
-        scheduledTimeMs: number,
-        name: string,
-        immediate?: boolean,
-        layer?: TransactionLayer,
-      ): DocumentId {
-        tm.assertActiveLayer(layer);
-        getComponentInfoFrom(convexGlobal, functionPath.componentPath);
-        if (hasPendingValues(parsedArgs)) {
-          throw new Error(
-            `Invalid arguments for "${functionPath.udfPath}": a scheduled ` +
-              `function cannot take an unresolved placeholder value.`,
-          );
-        }
-        const normalizedArgs = normalizeAndCloneConvexValue(
-          parsedArgs,
-          "schedulerArgs",
-        );
-        tm.getMetricsTracker()?.trackScheduledFunction(
-          computeConvexValueSize(normalizedArgs),
-        );
-        tm.ensureComponentWritable(db, layer);
-        const jobId = db.insert(
-          "_scheduled_functions",
-          {
-            args: [normalizedArgs],
-            name: functionPath.udfPath,
-            scheduledTime: scheduledTimeMs,
-            state: { kind: "pending" },
-          },
-          tm.getTime(),
-          convexGlobal.sharedCounters,
-        );
-        scheduler.stageJob({
-          jobId,
-          componentPath,
-          functionPath,
-          args: normalizedArgs,
-          name,
-          scheduledTime: scheduledTimeMs,
-          immediate,
-        });
-        return jobId;
-      },
-
-      cancelJobInMutation(
-        db: PersistentDatabase,
-        id: DocumentId,
-        layer?: TransactionLayer,
-      ): void {
-        tm.assertActiveLayer(layer);
-        if (getCurrentFrame()?.reqMeta?.scheduledFunctionId === id) {
-          if (isSelfCancellationBlockedVersion()) {
-            throw new Error(
-              "ScheduledFunctionCancelingItself: A mutation cannot cancel itself",
-            );
-          }
-          console.warn(
-            "A scheduled mutation canceling itself is deprecated and will throw an error in a future version of Convex.",
-          );
-          return;
-        }
-        cancelScheduledJob(db, id, layer);
-      },
-
-      cancelJobInAction(db: PersistentDatabase, id: DocumentId): void {
-        cancelScheduledJob(db, id);
-      },
-
-      async query(fnOrRef: any, args?: any): Promise<any> {
-        if (typeof fnOrRef === "function") {
-          const ownLock = findNestedLock(tm, false);
-          const isNested = ownLock !== null && ownLock.transactionActive;
-          const capturedArgs = captureArgs(
-            args ?? {},
-            isNested ? "nestedArgs" : "args",
-          );
-          return await withActiveParentLock((parentLayer) =>
-            runTxWithHandler({
-              kind: "query",
-              handler: fnOrRef,
-              args: capturedArgs,
-              functionPath: {
-                componentPath: ROOT_COMPONENT_PATH,
-                udfPath: "inline",
-              },
-              parentLayer,
-              fromTopLevel: true,
-            }),
-          );
-        }
-        const functionPath = getFunctionPathFromReference(
-          fnOrRef,
-          ROOT_COMPONENT_PATH,
-        );
-        return await hooks.queryFromPath(functionPath, args, undefined, true);
-      },
-
-      async mutation(fnOrRef: any, args?: any): Promise<any> {
-        if (typeof fnOrRef === "function") {
-          const ownLock = findNestedLock(tm, false);
-          const isNested = ownLock !== null && ownLock.transactionActive;
-          const capturedArgs = captureArgs(
-            args ?? {},
-            isNested ? "nestedArgs" : "args",
-          );
-          return await withActiveParentLock((parentLayer) =>
-            runTxWithHandler({
-              kind: "mutation",
-              handler: fnOrRef,
-              args: capturedArgs,
-              functionPath: {
-                componentPath: ROOT_COMPONENT_PATH,
-                udfPath: "inline",
-              },
-              parentLayer,
-              fromTopLevel: true,
-            }),
-          );
-        }
-        const functionPath = getFunctionPathFromReference(
-          fnOrRef,
-          ROOT_COMPONENT_PATH,
-        );
-        return await hooks.mutationFromPath(functionPath, args, undefined, true);
-      },
-
-      async action(fnOrRef: any, args?: any): Promise<any> {
-        if (typeof fnOrRef === "function") {
-          return await runActionWithHandler(
-            fnOrRef,
-            args ?? {},
-            { componentPath: ROOT_COMPONENT_PATH, udfPath: "inline" },
-            false,
-            undefined,
-            true,
-          );
-        }
-        const functionPath = getFunctionPathFromReference(
-          fnOrRef,
-          ROOT_COMPONENT_PATH,
-        );
-        return await hooks.actionFromPath(functionPath, args, true);
-      },
-
-      async run<T>(handler: (ctx: any) => Promise<T>): Promise<T> {
-        return await withActiveParentLock((parentLayer) =>
-          runTxWithHandler({
-            kind: "mutation",
-            handler,
-            args: {},
-            functionPath: {
-              componentPath: ROOT_COMPONENT_PATH,
-              udfPath: "custom",
-            },
-            parentLayer,
-            isRunCtx: true,
-            fromTopLevel: true,
-          }),
-        );
-      },
-
-      async fun(functionPath: FunctionPath, args: any): Promise<any> {
-        const ownLock = findNestedLock(tm, false);
-        const isNested = ownLock !== null && ownLock.transactionActive;
-        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
-        const { func } = await resolveFunction(
-          convexGlobal,
-          functionPath,
-          "any",
-        );
-        if (func.isQuery) {
-          return await hooks.queryFromPath(functionPath, capturedArgs);
-        }
-        if (func.isMutation) {
-          return await hooks.mutationFromPath(functionPath, capturedArgs);
-        }
-        if (func.isAction) {
-          return await hooks.actionFromPath(functionPath, capturedArgs);
-        }
+    const useSyscallCtx = checkConvexProxyForUdf();
+    const frameOpts = {
+      convexGlobal,
+      nestedTx: parentFrame?.nestedTx,
+      execCtx: childCtx,
+      reqMeta,
+      auth: authForChild,
+      globalOverrides: createActionGlobalOverrides(),
+      overridesShared: true,
+      knownOverrideBits: ACTION_OVERRIDE_BITS,
+      txTime: undefined,
+      isNested: false,
+    };
+    try {
+      const normalizedArgs = argsNormalized
+        ? args
+        : normalizeAndCloneConvexValue(parseArgs(args), "actionArgs");
+      if (argsNormalized && !argsKnownNoPending) {
         throw new Error(
-          `Expected a Convex function at "${functionPath.udfPath}"`,
+          "Invalid arguments: an unresolved placeholder value can only be passed to a query or mutation called from a mutation.",
         );
-      },
-
-      async fetch(path: string, init?: RequestInit): Promise<Response> {
-        assertNotDisposed();
-        const componentPath = ROOT_COMPONENT_PATH;
-        const router: HttpRouter = (
-          await getComponentInfoFrom(convexGlobal, componentPath).modules(
-            "http",
-          )
-        ).default;
-        if (!path.startsWith("/")) {
-          throw new Error(`Path given to \`t.fetch\` must start with a \`/\``);
-        }
-        const url = new URL(`https://some.convex.site${path}`);
-        const request = new Request(url, init);
-        const found = router.lookup(url.pathname, request.method as any);
-        if (!found) {
-          return new Response(`No HttpAction routed for ${url.pathname}`, {
-            status: 404,
-          });
-        }
-        const [func] = found;
-        const httpCtx: ExecutionContext = {
-          componentPath,
-          udfPath: "http",
-          udfType: "http",
-          depth: 0,
+      }
+      let rawResult: unknown;
+      if (useSyscallCtx) {
+        const a = (isInternal ? internalActionGeneric : actionGeneric)({
+          handler: (ctx: any, innerArgs: any) => handler(ctx, innerArgs),
+        }) as unknown as {
+          invokeAction: (
+            requestId: string,
+            argsStr: string,
+          ) => Promise<string>;
         };
-        const reqMeta = requestMetadataForExecution(true);
-        const db = getComponentInfoFrom(convexGlobal, componentPath).db;
-        const parentFrame = getCurrentFrame();
-        const frameOpts = {
-          convexGlobal,
-          nestedTx: parentFrame?.nestedTx,
-          execCtx: httpCtx,
-          reqMeta,
-          auth,
-          globalOverrides: createActionGlobalOverrides(),
-          knownOverrideBits: ACTION_OVERRIDE_BITS,
-          txTime: undefined,
-          isNested: false,
-        };
-        const useSyscallCtx = checkConvexProxyForUdf();
-        if (useSyscallCtx) {
-          const httpFn = httpActionGeneric((ctx: any, req: Request) =>
-            getHandler(func)(ctx, req),
-          ) as unknown as {
-            invokeHttpAction: (req: Request) => Promise<Response>;
-          };
-          try {
-            return await runInUdfFrame(frameOpts, () =>
-              httpFn.invokeHttpAction(request),
-            );
-          } catch (e) {
-            throw deserializeConvexErrorData(e);
-          }
-        }
+        const rawJson = await runInUdfFrame(frameOpts, () =>
+          a.invokeAction(
+            reqMeta.requestId,
+            JSON.stringify(convexToJson([normalizedArgs])),
+          ),
+        );
+        rawResult = jsonToConvex(JSON.parse(rawJson));
+      } else {
         const actionCtx = createFastActionCtx({
           convexGlobal,
           db,
-          auth,
-          execCtx: httpCtx,
+          auth: authForChild,
+          execCtx: childCtx,
           reqMeta,
-          visibility: "public",
-          hooks,
+          visibility: isInternal ? "internal" : "public",
+          hooks: this,
         });
-        return await runInUdfFrame(frameOpts, () =>
-          getHandler(func)(actionCtx, request),
+        rawResult = await runInUdfFrame(frameOpts, () =>
+          handler(actionCtx, normalizedArgs),
         );
-      },
-
-      executeOccCandidate,
-    };
-
-    return hooks;
+      }
+      const definedResult = rawResult === undefined ? null : rawResult;
+      const normResult = normalizeValueWithFlags(definedResult, "return");
+      const normalizedResult = normResult.value;
+      if (returnsValidator !== null) {
+        validateFunctionReturn(
+          returnsValidator,
+          normalizedResult,
+          "action",
+          functionPath.udfPath,
+          !normResult.hadPending,
+          true,
+        );
+      }
+      return normalizedResult as T;
+    } catch (e) {
+      throw useSyscallCtx
+        ? deserializeConvexErrorData(e)
+        : normalizeThrownError(e);
+    }
   }
 
-  const defaultHooks = makeHooks(new AuthFake(), DEFAULT_REQUEST_OPTIONS);
-  const syscalls = createSyscallBridge(convexGlobal, defaultHooks);
-  convexGlobal.syscall = syscalls.syscall;
-  convexGlobal.asyncSyscall = syscalls.asyncSyscall;
-  convexGlobal.jsSyscall = syscalls.jsSyscall;
+  async executeOccCandidate(
+    candidate: CapturedRaceCandidate<any>,
+    layer: TransactionLayer,
+  ): Promise<unknown> {
+    this._assertNotDisposed();
+    const convexGlobal = this._global;
+    const tm = this._tm;
+    let handler: (ctx: any, args: any) => any;
+    let argsObj: Record<string, Value> = {};
+    let argsNormalized = true;
+    let functionPath: FunctionPath = {
+      componentPath: ROOT_COMPONENT_PATH,
+      udfPath: "inline",
+    };
+    let isInternal = false;
+    let returnsValidator: ValidatorJSON | null = null;
 
-  scheduler.setExecutor(
-    async (job: ScheduledJobEntry, isGlobalFailureCounted: () => boolean) => {
-      if (convexGlobal._disposed) return;
-      const jobEpoch = getGlobalScheduleEpoch();
-      const reqMeta: RequestMetadataFake = {
-        ip: null,
-        userAgent: null,
-        requestId: newRequestId(),
-        scheduledFunctionId: job.jobId,
-        authToken: null,
+    if (typeof candidate === "function") {
+      handler = candidate;
+    } else {
+      const { ref, capturedArgs } = candidate;
+      functionPath = getFunctionPathFromReference(ref, ROOT_COMPONENT_PATH);
+      const resolved = await resolveFunction(
+        convexGlobal,
+        functionPath,
+        "mutation",
+      );
+      validateFunctionArgs(
+        resolved.args,
+        capturedArgs.value,
+        resolved.functionPath.udfPath,
+        false,
+        capturedArgs.knownNoPending,
+        capturedArgs.normalized,
+      );
+      argsObj = capturedArgs.value;
+      argsNormalized = capturedArgs.normalized;
+      handler = resolved.handler;
+      isInternal = resolved.isInternal;
+      returnsValidator = resolved.returns;
+    }
+
+    const authForChild = this._authForComponent(
+      functionPath.componentPath,
+      true,
+    );
+    const childCtx: ExecutionContext = {
+      componentPath: functionPath.componentPath,
+      udfPath: functionPath.udfPath,
+      udfType: "mutation",
+      depth: 0,
+    };
+    const reqMeta = this._requestMetadataForExecution(true);
+    const db = getComponentInfoFrom(
+      convexGlobal,
+      functionPath.componentPath,
+    ).db;
+
+    let useSyscallCtx = false;
+    try {
+      const txTime = tm.getTime();
+      useSyscallCtx = checkConvexProxyForUdf();
+      const normalizedArgs = argsNormalized
+        ? argsObj
+        : normalizeAndCloneConvexValue(argsObj, "args");
+      const frameOpts = {
+        convexGlobal,
+        nestedTx: layer.lock,
+        execCtx: childCtx,
+        reqMeta,
+        auth: authForChild,
+        globalOverrides: createTransactionGlobalOverrides(),
+        overridesShared: true,
+        knownOverrideBits: TX_OVERRIDE_BITS,
+        txTime,
+        isNested: false,
       };
-      const unauth = new AuthFake();
-      const jobHooks = makeHooks(unauth, DEFAULT_REQUEST_OPTIONS);
-
-      await runInUdfFrame(
-        {
+      let rawResult: unknown;
+      if (useSyscallCtx) {
+        const m = (isInternal ? internalMutationGeneric : mutationGeneric)({
+          handler: (ctx: any, a: any) => handler(ctx, a),
+        }) as unknown as {
+          invokeMutation: (argsStr: string) => Promise<string>;
+        };
+        const rawJson = await runInUdfFrame(frameOpts, () =>
+          m.invokeMutation(JSON.stringify(convexToJson([normalizedArgs]))),
+        );
+        rawResult = jsonToConvex(JSON.parse(rawJson));
+      } else {
+        const mutCtx = createFastMutationCtx({
           convexGlobal,
-          nestedTx: undefined,
-          execCtx: {
-            componentPath: job.componentPath,
-            udfPath: job.functionPath.udfPath,
-            udfType: "mutation",
-            depth: 0,
-          },
+          db,
+          auth: authForChild,
+          execCtx: childCtx,
           reqMeta,
-          auth: unauth,
-          globalOverrides: {},
-          knownOverrideBits: 0,
-          txTime: undefined,
-          isNested: false,
-          scheduledJobEpoch: jobEpoch,
+          visibility: isInternal ? "internal" : "public",
+          hooks: this,
+          layer,
+        });
+        rawResult = await runInUdfFrame(frameOpts, () =>
+          handler(mutCtx, normalizedArgs),
+        );
+      }
+      validateNotQueryReturn(rawResult);
+      const definedResult = rawResult === undefined ? null : rawResult;
+      const normResult = normalizeValueWithFlags(definedResult, "nestedReturn");
+      const normalizedResult = normResult.value;
+      if (returnsValidator !== null) {
+        validateFunctionReturn(
+          returnsValidator,
+          normalizedResult,
+          "mutation",
+          functionPath.udfPath,
+          !normResult.hadPending,
+          true,
+        );
+      }
+      return normalizedResult;
+    } catch (e) {
+      throw useSyscallCtx
+        ? deserializeConvexErrorData(e)
+        : normalizeThrownError(e);
+    }
+  }
+
+  private _cancelScheduledJob(
+    db: PersistentDatabase,
+    id: DocumentId,
+    layer?: TransactionLayer,
+  ): void {
+    const job = db.get("_scheduled_functions", id) as
+      | ScheduledFunctionDoc
+      | null;
+    if (job === null) {
+      throw new Error(`Patch on non-existent document with ID "${id}"`);
+    }
+    const kind = job.state.kind;
+    if (kind === "success" || kind === "failed" || kind === "canceled") {
+      return;
+    }
+    this._tm.ensureComponentWritable(db, layer);
+    db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+    this._scheduler.stageCancel(id);
+  }
+
+  getDb(componentPath = getCurrentComponentPath()): PersistentDatabase {
+    return getComponentInfoFrom(this._global, componentPath).db;
+  }
+
+  getComponentInfo(componentPath: string): ComponentInfo {
+    return getComponentInfoFrom(this._global, componentPath);
+  }
+
+  ensureComponentWritable(
+    db: PersistentDatabase,
+    layer?: TransactionLayer,
+  ): void {
+    this._tm.ensureComponentWritable(db, layer);
+  }
+
+  assertActiveLayer(layer?: TransactionLayer): void {
+    this._tm.assertActiveLayer(layer);
+  }
+
+  assertUsableLayer(layer?: TransactionLayer): TransactionLayer | undefined {
+    return this._tm.assertUsableLayer(layer);
+  }
+
+  acquireLayerTurn(layer?: TransactionLayer): Promise<() => void> {
+    return this._tm.acquireLayerTurn(layer);
+  }
+
+  runInLayer<T>(
+    layer: TransactionLayer | undefined,
+    op: () => T,
+  ): T | Promise<T> {
+    return this._tm.runInLayer(layer, op);
+  }
+
+  getActiveLayerForCurrentFrame(): TransactionLayer | null {
+    return this._tm.getActiveLayerForCurrentFrame();
+  }
+
+  getMetricsTracker(): TransactionMetricsTracker | null {
+    return this._tm.getMetricsTracker();
+  }
+
+  getFilesRead(): Set<string> {
+    return this._tm.getFilesRead();
+  }
+
+  getTxTime(): number {
+    return this._tm.getTime();
+  }
+
+  getSnapshotTs(): bigint {
+    return this._tm.getSnapshotTs();
+  }
+
+  getProfileOut(): QueryProfileEntry[] | undefined {
+    return this._currentSameGlobalFrame()?.profileSession?.queries;
+  }
+
+  async runInComponent<T>(
+    componentPath: string,
+    fn: (ctx: any) => Promise<T>,
+    fromTopLevel = false,
+  ): Promise<T> {
+    return await this._withActiveParentLock((parentLayer) =>
+      this._runTxWithHandler({
+        kind: "mutation",
+        handler: fn,
+        args: {},
+        argsNormalized: true,
+        functionPath: { componentPath, udfPath: "custom" },
+        parentLayer,
+        isRunCtx: true,
+        fromTopLevel,
+      }),
+    );
+  }
+
+  private async _queryFromPathCaptured(
+    functionPath: FunctionPath,
+    captured: CapturedArgs,
+    transactionLimits?: Partial<TransactionMetrics>,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const capturedLimits = transactionLimits
+      ? { ...transactionLimits }
+      : undefined;
+    return await this._withActiveParentLock(async (parentLayer) => {
+      const resolved = await resolveFunction(
+        this._global,
+        functionPath,
+        "query",
+      );
+      if (parentLayer !== null) {
+        this._tm.assertActiveLayer(parentLayer);
+      }
+      if (captured.hasError) {
+        throw captured.error;
+      }
+      validateFunctionArgs(
+        resolved.args,
+        captured.value ?? {},
+        resolved.functionPath.udfPath,
+        parentLayer !== null,
+        captured.knownNoPending,
+        captured.normalized,
+      );
+      return await this._runTxWithHandler({
+        kind: "query",
+        handler: resolved.handler,
+        args: captured.value,
+        argsNormalized: captured.normalized,
+        argsKnownNoPending: captured.knownNoPending,
+        functionPath: resolved.functionPath,
+        parentLayer,
+        transactionLimits: capturedLimits,
+        isInternal: resolved.isInternal,
+        returnsValidator: resolved.returns,
+        fromTopLevel,
+      });
+    });
+  }
+
+  async queryFromPath(
+    functionPath: FunctionPath,
+    args: any,
+    transactionLimits?: Partial<TransactionMetrics>,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const captured = captureArgsWithFlags(args);
+    return await this._queryFromPathCaptured(
+      functionPath,
+      captured,
+      transactionLimits,
+      fromTopLevel,
+    );
+  }
+
+  async snapshotQueryFromPath(
+    functionPath: FunctionPath,
+    args: any,
+    transactionLimits?: Partial<TransactionMetrics>,
+  ): Promise<any> {
+    const captured = captureArgsWithFlags(args);
+    const capturedLimits = transactionLimits
+      ? { ...transactionLimits }
+      : undefined;
+    return await this._withActiveParentLock(async (parentLayer) => {
+      if (parentLayer === null) {
+        throw new Error("Parent transaction is no longer active.");
+      }
+      let stashed: Map<PersistentDatabase, TxFrame[]> | null = null;
+      try {
+        const resolved = await resolveFunction(
+          this._global,
+          functionPath,
+          "query",
+        );
+        this._tm.assertActiveLayer(parentLayer);
+        if (captured.hasError) {
+          throw captured.error;
+        }
+        validateFunctionArgs(
+          resolved.args,
+          captured.value ?? {},
+          resolved.functionPath.udfPath,
+          true,
+          captured.knownNoPending,
+          captured.normalized,
+        );
+        stashed = this._tm.stashWrites(parentLayer);
+        return await this._runTxWithHandler({
+          kind: "query",
+          handler: resolved.handler,
+          args: captured.value,
+          argsNormalized: captured.normalized,
+          argsKnownNoPending: captured.knownNoPending,
+          functionPath: resolved.functionPath,
+          parentLayer,
+          transactionLimits: capturedLimits,
+          isInternal: resolved.isInternal,
+          returnsValidator: resolved.returns,
+        });
+      } finally {
+        if (stashed !== null) {
+          this._tm.restoreWrites(stashed, parentLayer);
+        }
+      }
+    });
+  }
+
+  private async _mutationFromPathCaptured(
+    functionPath: FunctionPath,
+    captured: CapturedArgs,
+    transactionLimits?: Partial<TransactionMetrics>,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const capturedLimits = transactionLimits
+      ? { ...transactionLimits }
+      : undefined;
+    return await this._withActiveParentLock(async (parentLayer) => {
+      const resolved = await resolveFunction(
+        this._global,
+        functionPath,
+        "mutation",
+      );
+      if (parentLayer !== null) {
+        this._tm.assertActiveLayer(parentLayer);
+      }
+      if (captured.hasError) {
+        throw captured.error;
+      }
+      validateFunctionArgs(
+        resolved.args,
+        captured.value ?? {},
+        resolved.functionPath.udfPath,
+        parentLayer !== null,
+        captured.knownNoPending,
+        captured.normalized,
+      );
+      return await this._runTxWithHandler({
+        kind: "mutation",
+        handler: resolved.handler,
+        args: captured.value,
+        argsNormalized: captured.normalized,
+        argsKnownNoPending: captured.knownNoPending,
+        functionPath: resolved.functionPath,
+        parentLayer,
+        transactionLimits: capturedLimits,
+        isInternal: resolved.isInternal,
+        returnsValidator: resolved.returns,
+        fromTopLevel,
+      });
+    });
+  }
+
+  async mutationFromPath(
+    functionPath: FunctionPath,
+    args: any,
+    transactionLimits?: Partial<TransactionMetrics>,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const captured = captureArgsWithFlags(args);
+    return await this._mutationFromPathCaptured(
+      functionPath,
+      captured,
+      transactionLimits,
+      fromTopLevel,
+    );
+  }
+
+  private async _actionFromPathCaptured(
+    functionPath: FunctionPath,
+    captured: CapturedArgs,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const resolved = await resolveFunction(
+      this._global,
+      functionPath,
+      "action",
+    );
+    if (captured.hasError) {
+      throw captured.error;
+    }
+    validateFunctionArgs(
+      resolved.args,
+      captured.value ?? {},
+      resolved.functionPath.udfPath,
+      false,
+      captured.knownNoPending,
+      captured.normalized,
+    );
+    return await this._runActionWithHandler(
+      resolved.handler,
+      captured.value,
+      resolved.functionPath,
+      resolved.isInternal,
+      resolved.returns,
+      fromTopLevel,
+      captured.normalized,
+      captured.knownNoPending,
+    );
+  }
+
+  async actionFromPath(
+    functionPath: FunctionPath,
+    args: any,
+    fromTopLevel = false,
+  ): Promise<any> {
+    const captured = captureArgsWithFlags(args);
+    return await this._actionFromPathCaptured(
+      functionPath,
+      captured,
+      fromTopLevel,
+    );
+  }
+
+  scheduleJobInTx(
+    db: PersistentDatabase,
+    componentPath: string,
+    functionPath: FunctionPath,
+    parsedArgs: Value,
+    scheduledTimeMs: number,
+    name: string,
+    immediate?: boolean,
+    layer?: TransactionLayer,
+  ): DocumentId {
+    this._tm.assertActiveLayer(layer);
+    getComponentInfoFrom(this._global, functionPath.componentPath);
+    const normalizedArgs = normalizeAndCloneConvexValue(
+      parsedArgs,
+      "nestedArgs",
+    );
+    if (lastNormalizeMeta.hadPending) {
+      throw new Error(
+        `Invalid arguments for "${functionPath.udfPath}": a scheduled ` +
+          `function cannot take an unresolved placeholder value.`,
+      );
+    }
+    this._tm
+      .getMetricsTracker()
+      ?.trackScheduledFunction(computeConvexValueSize(normalizedArgs));
+    this._tm.ensureComponentWritable(db, layer);
+    const jobId = db.insert(
+      "_scheduled_functions",
+      {
+        args: [normalizedArgs],
+        name: functionPath.udfPath,
+        scheduledTime: scheduledTimeMs,
+        state: { kind: "pending" },
+      },
+      this._tm.getTime(),
+      this._global.sharedCounters,
+    );
+    this._scheduler.stageJob({
+      jobId,
+      componentPath,
+      functionPath,
+      args: normalizedArgs,
+      name,
+      scheduledTime: scheduledTimeMs,
+      immediate,
+    });
+    return jobId;
+  }
+
+  cancelJobInMutation(
+    db: PersistentDatabase,
+    id: DocumentId,
+    layer?: TransactionLayer,
+  ): void {
+    this._tm.assertActiveLayer(layer);
+    if (this._currentSameGlobalFrame()?.reqMeta?.scheduledFunctionId === id) {
+      if (isSelfCancellationBlockedVersion()) {
+        throw new Error(
+          "ScheduledFunctionCancelingItself: A mutation cannot cancel itself",
+        );
+      }
+      console.warn(
+        "A scheduled mutation canceling itself is deprecated and will throw an error in a future version of Convex.",
+      );
+      return;
+    }
+    this._cancelScheduledJob(db, id, layer);
+  }
+
+  cancelJobInAction(db: PersistentDatabase, id: DocumentId): void {
+    this._cancelScheduledJob(db, id);
+  }
+
+  async query(fnOrRef: any, args?: any): Promise<any> {
+    if (typeof fnOrRef === "function") {
+      const captured = captureArgsWithFlags(args ?? {});
+      return await this._withActiveParentLock((parentLayer) =>
+        this._runTxWithHandler({
+          kind: "query",
+          handler: fnOrRef,
+          args: captured.value,
+          argsNormalized: captured.normalized,
+          argsKnownNoPending: captured.knownNoPending,
+          argsHasError: captured.hasError,
+          argsError: captured.error,
+          functionPath: {
+            componentPath: ROOT_COMPONENT_PATH,
+            udfPath: "inline",
+          },
+          parentLayer,
+          fromTopLevel: true,
+        }),
+      );
+    }
+    const functionPath = getFunctionPathFromReference(
+      fnOrRef,
+      ROOT_COMPONENT_PATH,
+    );
+    return await this.queryFromPath(functionPath, args, undefined, true);
+  }
+
+  async mutation(fnOrRef: any, args?: any): Promise<any> {
+    if (typeof fnOrRef === "function") {
+      const captured = captureArgsWithFlags(args ?? {});
+      return await this._withActiveParentLock((parentLayer) =>
+        this._runTxWithHandler({
+          kind: "mutation",
+          handler: fnOrRef,
+          args: captured.value,
+          argsNormalized: captured.normalized,
+          argsKnownNoPending: captured.knownNoPending,
+          argsHasError: captured.hasError,
+          argsError: captured.error,
+          functionPath: {
+            componentPath: ROOT_COMPONENT_PATH,
+            udfPath: "inline",
+          },
+          parentLayer,
+          fromTopLevel: true,
+        }),
+      );
+    }
+    const functionPath = getFunctionPathFromReference(
+      fnOrRef,
+      ROOT_COMPONENT_PATH,
+    );
+    return await this.mutationFromPath(functionPath, args, undefined, true);
+  }
+
+  async action(fnOrRef: any, args?: any): Promise<any> {
+    if (typeof fnOrRef === "function") {
+      return await this._runActionWithHandler(
+        fnOrRef,
+        args ?? {},
+        { componentPath: ROOT_COMPONENT_PATH, udfPath: "inline" },
+        false,
+        null,
+        true,
+        false,
+      );
+    }
+    const functionPath = getFunctionPathFromReference(
+      fnOrRef,
+      ROOT_COMPONENT_PATH,
+    );
+    return await this.actionFromPath(functionPath, args, true);
+  }
+
+  async run<T>(handler: (ctx: any) => Promise<T>): Promise<T> {
+    return await this._withActiveParentLock((parentLayer) =>
+      this._runTxWithHandler({
+        kind: "mutation",
+        handler,
+        args: {},
+        argsNormalized: true,
+        functionPath: {
+          componentPath: ROOT_COMPONENT_PATH,
+          udfPath: "custom",
         },
+        parentLayer,
+        isRunCtx: true,
+        fromTopLevel: true,
+      }),
+    );
+  }
+
+  async fun(functionPath: FunctionPath, args: any): Promise<any> {
+    const captured = captureArgsWithFlags(args);
+    const { func } = await resolveFunction(this._global, functionPath, "any");
+    if (func.isQuery) {
+      return await this._queryFromPathCaptured(functionPath, captured);
+    }
+    if (func.isMutation) {
+      return await this._mutationFromPathCaptured(functionPath, captured);
+    }
+    if (func.isAction) {
+      return await this._actionFromPathCaptured(functionPath, captured);
+    }
+    throw new Error(`Expected a Convex function at "${functionPath.udfPath}"`);
+  }
+
+  async fetch(path: string, init?: RequestInit): Promise<Response> {
+    this._assertNotDisposed();
+    const convexGlobal = this._global;
+    const componentPath = ROOT_COMPONENT_PATH;
+    const router: HttpRouter = (
+      await runWithConvexGlobal(convexGlobal, () =>
+        getComponentInfoFrom(convexGlobal, componentPath).modules("http"),
+      )
+    ).default;
+    if (!path.startsWith("/")) {
+      throw new Error(`Path given to \`t.fetch\` must start with a \`/\``);
+    }
+    const url = new URL(`https://some.convex.site${path}`);
+    const request = new Request(url, init);
+    const found = router.lookup(url.pathname, request.method as any);
+    if (!found) {
+      return new Response(`No HttpAction routed for ${url.pathname}`, {
+        status: 404,
+      });
+    }
+    const [func] = found;
+    const httpCtx: ExecutionContext = {
+      componentPath,
+      udfPath: "http",
+      udfType: "http",
+      depth: 0,
+    };
+    const reqMeta = this._requestMetadataForExecution(true);
+    const db = getComponentInfoFrom(convexGlobal, componentPath).db;
+    const parentFrame = getCurrentFrame();
+    const frameOpts = {
+      convexGlobal,
+      nestedTx: parentFrame?.nestedTx,
+      execCtx: httpCtx,
+      reqMeta,
+      auth: this._auth,
+      globalOverrides: createActionGlobalOverrides(),
+      overridesShared: true,
+      knownOverrideBits: ACTION_OVERRIDE_BITS,
+      txTime: undefined,
+      isNested: false,
+    };
+    const useSyscallCtx = checkConvexProxyForUdf();
+    if (useSyscallCtx) {
+      const httpFn = httpActionGeneric((ctx: any, req: Request) =>
+        getHandler(func)(ctx, req),
+      ) as unknown as {
+        invokeHttpAction: (req: Request) => Promise<Response>;
+      };
+      try {
+        return await runInUdfFrame(frameOpts, () =>
+          httpFn.invokeHttpAction(request),
+        );
+      } catch (e) {
+        throw deserializeConvexErrorData(e);
+      }
+    }
+    const actionCtx = createFastActionCtx({
+      convexGlobal,
+      db,
+      auth: this._auth,
+      execCtx: httpCtx,
+      reqMeta,
+      visibility: "public",
+      hooks: this,
+    });
+    return await runInUdfFrame(frameOpts, () =>
+      getHandler(func)(actionCtx, request),
+    );
+  }
+}
+
+async function executeScheduledJob(
+  rawGlobal: ConvexGlobal,
+  job: ScheduledJobEntry,
+  isGlobalFailureCounted: () => boolean,
+): Promise<void> {
+  const convexGlobal = rawGlobal as ConvexGlobalImpl;
+  if (convexGlobal._disposed) return;
+  const tm = convexGlobal.transactionManager;
+  const jobEpoch = getGlobalScheduleEpoch();
+  const reqMeta: RequestMetadataFake = {
+    ip: null,
+    userAgent: null,
+    requestId: newRequestId(),
+    scheduledFunctionId: job.jobId,
+    authToken: null,
+  };
+  const jobHooks = convexGlobal.defaultHooks;
+
+  await runInUdfFrame(
+    {
+      convexGlobal,
+      nestedTx: undefined,
+      execCtx: {
+        componentPath: job.componentPath,
+        udfPath: job.functionPath.udfPath,
+        udfType: "mutation",
+        depth: 0,
+      },
+      reqMeta,
+      auth: DEFAULT_AUTH_FAKE,
+      globalOverrides: EMPTY_GLOBAL_OVERRIDES,
+      overridesShared: true,
+      knownOverrideBits: 0,
+      txTime: undefined,
+      isNested: false,
+      scheduledJobEpoch: jobEpoch,
+    },
+    async () => {
+      if (convexGlobal._disposed) return;
+      const db = getComponentInfoFrom(convexGlobal, job.componentPath).db;
+      const canceled = await jobHooks.runInComponent(
+        job.componentPath,
         async () => {
-          if (convexGlobal._disposed) return;
-          const db = getComponentInfoFrom(convexGlobal, job.componentPath).db;
-          const canceled = await jobHooks.runInComponent(
-            job.componentPath,
-            async () => {
-              const doc = db.get("_scheduled_functions", job.jobId) as
-                | ScheduledFunctionDoc
-                | null;
-              if (!doc || doc.state.kind === "canceled") return true;
-              if (doc.state.kind !== "pending") {
-                throw new Error(
-                  `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${doc.state.kind}`,
-                );
-              }
-              tm.ensureComponentWritable(db);
-              db.patch("_scheduled_functions", job.jobId, {
-                state: { kind: "inProgress" },
-              });
-              return false;
-            },
-          );
-          if (canceled || convexGlobal._disposed) return;
-
-          try {
-            await jobHooks.fun(job.functionPath, job.args);
-          } catch (error) {
-            if (convexGlobal._disposed) return;
-            console.error(
-              `Error when running scheduled function ${job.name}`,
-              error,
+          const doc = db.get("_scheduled_functions", job.jobId) as
+            | ScheduledFunctionDoc
+            | null;
+          if (!doc || doc.state.kind === "canceled") return true;
+          if (doc.state.kind !== "pending") {
+            throw new Error(
+              `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${doc.state.kind}`,
             );
-            await jobHooks.runInComponent(job.componentPath, async () => {
-              const doc = db.get("_scheduled_functions", job.jobId) as
-                | ScheduledFunctionDoc
-                | null;
-              if (!doc || doc.state.kind === "canceled") return;
-              tm.ensureComponentWritable(db);
-              db.patch("_scheduled_functions", job.jobId, {
-                state: { kind: "failed" },
-                completedTime: virtualNow(convexGlobal),
-              });
-            });
-            const failureEvent: ScheduledFunctionFailureEvent = {
-              name: job.name,
-              error,
-              jobId: job.jobId,
-              componentPath: job.componentPath,
-              udfPath: job.functionPath.udfPath,
-              args: job.args,
-            };
-            const notifyListeners = (
-              listeners: Iterable<ScheduledFunctionFailureListener>,
-            ) => {
-              for (const listener of listeners) {
-                try {
-                  listener(failureEvent);
-                } catch (listenerError) {
-                  console.error(
-                    "Error in scheduled function failure listener",
-                    listenerError,
-                  );
-                }
-              }
-            };
-            notifyListeners(convexGlobal._failureListeners);
-            if (isGlobalFailureCounted()) {
-              notifyListeners(globalScheduledFailureListeners);
-            }
-            return;
           }
-
-          if (convexGlobal._disposed) return;
-          await jobHooks.runInComponent(job.componentPath, async () => {
-            const doc = db.get("_scheduled_functions", job.jobId) as
-              | ScheduledFunctionDoc
-              | null;
-            if (!doc || doc.state.kind === "canceled") return;
-            if (doc.state.kind !== "inProgress") {
-              throw new Error(
-                `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${doc.state.kind}`,
-              );
-            }
-            tm.ensureComponentWritable(db);
-            db.patch("_scheduled_functions", job.jobId, {
-              state: { kind: "success" },
-              completedTime: virtualNow(convexGlobal),
-            });
+          tm.ensureComponentWritable(db);
+          db.patch("_scheduled_functions", job.jobId, {
+            state: { kind: "inProgress" },
           });
+          return false;
         },
       );
+      if (canceled || convexGlobal._disposed) return;
+
+      try {
+        await jobHooks.fun(job.functionPath, job.args);
+      } catch (error) {
+        if (convexGlobal._disposed) return;
+        console.error(
+          `Error when running scheduled function ${job.name}`,
+          error,
+        );
+        await jobHooks.runInComponent(job.componentPath, async () => {
+          const doc = db.get("_scheduled_functions", job.jobId) as
+            | ScheduledFunctionDoc
+            | null;
+          if (!doc || doc.state.kind === "canceled") return;
+          tm.ensureComponentWritable(db);
+          db.patch("_scheduled_functions", job.jobId, {
+            state: { kind: "failed" },
+            completedTime: virtualNow(convexGlobal),
+          });
+        });
+        const failureEvent: ScheduledFunctionFailureEvent = {
+          name: job.name,
+          error,
+          jobId: job.jobId,
+          componentPath: job.componentPath,
+          udfPath: job.functionPath.udfPath,
+          args: job.args,
+        };
+        const notifyListeners = (
+          listeners: Iterable<ScheduledFunctionFailureListener>,
+        ) => {
+          for (const listener of listeners) {
+            try {
+              listener(failureEvent);
+            } catch (listenerError) {
+              console.error(
+                "Error in scheduled function failure listener",
+                listenerError,
+              );
+            }
+          }
+        };
+        if (
+          convexGlobal._failureListeners !== null &&
+          convexGlobal._failureListeners.size > 0
+        ) {
+          notifyListeners(convexGlobal._failureListeners);
+        }
+        if (isGlobalFailureCounted()) {
+          notifyListeners(globalScheduledFailureListeners);
+        }
+        return;
+      }
+
+      if (convexGlobal._disposed) return;
+      await jobHooks.runInComponent(job.componentPath, async () => {
+        const doc = db.get("_scheduled_functions", job.jobId) as
+          | ScheduledFunctionDoc
+          | null;
+        if (!doc || doc.state.kind === "canceled") return;
+        if (doc.state.kind !== "inProgress") {
+          throw new Error(
+            `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${doc.state.kind}`,
+          );
+        }
+        tm.ensureComponentWritable(db);
+        db.patch("_scheduled_functions", job.jobId, {
+          state: { kind: "success" },
+          completedTime: virtualNow(convexGlobal),
+        });
+      });
     },
   );
+}
 
-  function captureSnapshotUnchecked(): WorldSnapshot<DataModel> {
+function forkFromInternalSnapshot<DataModel extends GenericDataModel>(
+  internal: InternalWorldSnapshot,
+  options?: ForkOptions,
+): TestConvexSimRoot<DataModel> {
+  const autoArm = options?.autoArmScheduler ?? false;
+  const components = new Map<string, ComponentInfo>();
+  for (const [path, compSnap] of internal.componentSnapshots) {
+    components.set(path, {
+      db: PersistentDatabase.fromSnapshot(compSnap),
+      modules: internal.componentModules.get(path)!,
+    });
+  }
+  const forkedGlobal = new ConvexGlobalImpl(
+    components,
+    internal.limitsConfig,
+    autoArm,
+    {
+      nextDocIds: new Map(internal.sharedCounters.nextDocIds),
+      lastCreationTime: internal.sharedCounters.lastCreationTime,
+    },
+    internal.clockOffsetMs,
+    internal.lastCommitTs,
+    internal.deploymentJwtKey,
+  );
+  forkedGlobal.scheduler.restore(internal.pendingJobsSnapshot, autoArm);
+  return createRootAccessor<DataModel>(forkedGlobal, forkedGlobal.defaultHooks);
+}
+
+async function runRaceOrderLocked<DataModel extends GenericDataModel>(
+  targetGlobal: ConvexGlobalImpl,
+  targetHooks: RuntimeHooks,
+  candidates: ReadonlyArray<CapturedRaceCandidate<DataModel>>,
+  indexMap: readonly number[],
+  throwOnConflict: boolean,
+): Promise<RaceOrderResult> {
+  const targetTm = targetGlobal.transactionManager;
+  const targetScheduler = targetGlobal.scheduler;
+
+  const s0Components = new Map<string, ComponentDbSnapshot>();
+  for (const [path, comp] of targetGlobal.components) {
+    s0Components.set(path, comp.db.snapshot());
+  }
+
+  const restoreAllToS0 = () => {
+    for (const [path, snap] of s0Components) {
+      targetGlobal.components.get(path)!.db.restore(snap);
+    }
+  };
+
+  type TrialCapture = {
+    originalIndex: number;
+    rawResult: unknown;
+    readIntervalsByComponent: Map<string, OccReadInterval[]>;
+    deltasByComponent: Map<string, OccWriteDelta>;
+    stagedJobs: ScheduledJobEntry[];
+    stagedCancels: DocumentId[];
+  };
+
+  const trials: TrialCapture[] = [];
+
+  try {
+    for (let i = 0; i < candidates.length; i++) {
+      restoreAllToS0();
+      const trialLayer = targetTm.beginOccTrial();
+      let rawResult: unknown;
+      try {
+        rawResult = await targetHooks.executeOccCandidate(
+          candidates[i]!,
+          trialLayer,
+        );
+      } catch (err) {
+        targetTm.abortOccTrial(trialLayer);
+        throw err;
+      }
+      const extracted = targetTm.extractOccTrial(trialLayer);
+      trials.push({
+        originalIndex: indexMap[i]!,
+        rawResult,
+        ...extracted,
+      });
+    }
+  } catch (err) {
+    restoreAllToS0();
+    throw err;
+  }
+
+  restoreAllToS0();
+  const committedWriteEntriesByComponent = new Map<string, OccWriteEntry[]>();
+  const committed: RaceOutcomeEntry[] = [];
+  const conflicts: RaceConflictEntry[] = [];
+  const results: RaceOrderResult["results"] = new Array(candidates.length);
+
+  for (let i = 0; i < trials.length; i++) {
+    const trial = trials[i]!;
+    let conflictDetails = null;
+
+    if (i > 0) {
+      for (const [compPath, readIntervals] of trial.readIntervalsByComponent) {
+        const written = committedWriteEntriesByComponent.get(compPath);
+        if (written === undefined || written.length === 0) continue;
+        const compDb = targetGlobal.components.get(compPath)!.db;
+        const found = detectOccConflict(compDb, readIntervals, written);
+        if (found !== null) {
+          conflictDetails = found;
+          break;
+        }
+      }
+    }
+
+    if (conflictDetails !== null) {
+      const occError = new OccConflictError(conflictDetails);
+      if (throwOnConflict) {
+        throw occError;
+      }
+      conflicts.push({ index: trial.originalIndex, error: occError });
+      results[trial.originalIndex] = { status: "conflict", error: occError };
+      continue;
+    }
+
+    const commitTs = targetTm.allocateCommitTs();
+    for (const [compPath, delta] of trial.deltasByComponent) {
+      const compDb = targetGlobal.components.get(compPath)!.db;
+      compDb.applyRebasedDelta(delta, commitTs);
+      let bucket = committedWriteEntriesByComponent.get(compPath);
+      if (bucket === undefined) {
+        bucket = [];
+        committedWriteEntriesByComponent.set(compPath, bucket);
+      }
+      for (let k = 0; k < delta.writeEntries.length; k++) {
+        const entry = delta.writeEntries[k]!;
+        bucket.push({
+          ...entry,
+          newDoc:
+            entry.newDoc === null
+              ? null
+              : (substituteCommitTs(
+                  entry.newDoc,
+                  commitTs,
+                ) as OccWriteEntry["newDoc"]),
+        });
+      }
+    }
+    targetScheduler.commitExternalJobs(trial.stagedJobs, trial.stagedCancels);
+    const finalResult = substituteCommitTs(trial.rawResult, commitTs);
+    committed.push({ index: trial.originalIndex, result: finalResult });
+    results[trial.originalIndex] = {
+      status: "committed",
+      value: finalResult,
+    };
+  }
+
+  return { committed, conflicts, results };
+}
+
+class ConvexGlobalImpl implements ConvexGlobal {
+  components: Map<string, ComponentInfo>;
+  transactionManager: TransactionManager;
+  scheduler: Scheduler;
+  deploymentJwtKey: Promise<DeploymentJwtKey> | null;
+  sharedCounters: SharedCounters;
+  _clockOffsetMs: number;
+  _disposed = false;
+  _failureListeners: Set<(job: any) => void> | null = null;
+  readonly defaultHooks: RuntimeHooks;
+  #syscallBridge: {
+    syscall: (op: string, args: string) => string;
+    asyncSyscall: (op: string, args: string) => Promise<string>;
+    jsSyscall: (op: string, args: Record<string, unknown>) => Promise<unknown>;
+  } | null = null;
+
+  constructor(
+    components: Map<string, ComponentInfo>,
+    limitsConfig: Partial<TransactionMetrics> | boolean,
+    autoArmScheduler: boolean,
+    sharedCounters: SharedCounters,
+    clockOffsetMs: number,
+    lastCommitTs: bigint,
+    deploymentJwtKey: Promise<DeploymentJwtKey> | null,
+  ) {
+    this.components = components;
+    this.deploymentJwtKey = deploymentJwtKey;
+    this.sharedCounters = sharedCounters;
+    this._clockOffsetMs = clockOffsetMs;
+
+    const tm = new TransactionManager(this, limitsConfig);
+    tm.setLastCommitTs(lastCommitTs);
+    this.transactionManager = tm;
+    this.scheduler = new Scheduler(this, autoArmScheduler, executeScheduledJob);
+    this.defaultHooks = new RuntimeHooks(
+      this,
+      DEFAULT_AUTH_FAKE,
+      DEFAULT_REQUEST_OPTIONS,
+    );
+
+    ensureGlobalProxy();
+  }
+
+  #ensureSyscallBridge() {
+    if (this.#syscallBridge === null) {
+      this.#syscallBridge = createSyscallBridge(this, this.defaultHooks);
+    }
+    return this.#syscallBridge;
+  }
+
+  syscall(op: string, args: string): string {
+    return this.#ensureSyscallBridge().syscall(op, args);
+  }
+
+  asyncSyscall(op: string, args: string): Promise<string> {
+    return this.#ensureSyscallBridge().asyncSyscall(op, args);
+  }
+
+  jsSyscall(op: string, args: Record<string, unknown>): Promise<unknown> {
+    return this.#ensureSyscallBridge().jsSyscall(op, args);
+  }
+
+  makeHooks(auth: AuthFake, requestOptions: RequestOptions): RuntimeHooks {
+    if (
+      auth === DEFAULT_AUTH_FAKE &&
+      requestOptions === DEFAULT_REQUEST_OPTIONS
+    ) {
+      return this.defaultHooks;
+    }
+    return new RuntimeHooks(this, auth, requestOptions);
+  }
+
+  captureSnapshotUnchecked<
+    DataModel extends GenericDataModel,
+  >(): WorldSnapshot<DataModel> {
     const componentSnapshots = new Map<string, ComponentDbSnapshot>();
     const componentModules = new Map<string, ComponentInfo["modules"]>();
-    for (const [path, comp] of convexGlobal.components) {
+    for (const [path, comp] of this.components) {
       componentSnapshots.set(path, comp.db.snapshot());
       componentModules.set(path, comp.modules);
     }
@@ -2544,145 +3000,114 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
     const internal: InternalWorldSnapshot = {
       componentSnapshots,
       componentModules,
-      pendingJobsSnapshot: scheduler.snapshot(),
-      clockOffsetMs: convexGlobal._clockOffsetMs,
-      lastCommitTs: tm.getLastCommitTs(),
+      pendingJobsSnapshot: this.scheduler.snapshot(),
+      clockOffsetMs: this._clockOffsetMs,
+      lastCommitTs: this.transactionManager.getLastCommitTs(),
       sharedCounters: {
-        nextDocIds: new Map(convexGlobal.sharedCounters.nextDocIds),
-        lastCreationTime: convexGlobal.sharedCounters.lastCreationTime,
+        nextDocIds: new Map(this.sharedCounters.nextDocIds),
+        lastCreationTime: this.sharedCounters.lastCreationTime,
       },
-      limitsConfig: tm.getLimitsConfig(),
-      deploymentJwtKey: convexGlobal.deploymentJwtKey,
+      limitsConfig: this.transactionManager.getLimitsConfig(),
+      deploymentJwtKey: this.deploymentJwtKey,
     };
 
-    const snapshot: WorldSnapshot<DataModel> = {
-      fork(options?: ForkOptions): TestConvexSimRoot<DataModel> {
-        const autoArm = options?.autoArmScheduler ?? false;
-        const components = new Map<string, ComponentInfo>();
-        for (const [path, compSnap] of internal.componentSnapshots) {
-          const db = new PersistentDatabase(compSnap.schema, path);
-          db.restore(compSnap);
-          components.set(path, {
-            db,
-            modules: internal.componentModules.get(path)!,
-          });
-        }
-        const forkedGlobal = createConvexGlobalSkeleton(
-          components,
-          internal.limitsConfig,
-          autoArm,
-          {
-            nextDocIds: new Map(internal.sharedCounters.nextDocIds),
-            lastCreationTime: internal.sharedCounters.lastCreationTime,
-          },
-          internal.clockOffsetMs,
-          internal.lastCommitTs,
-          internal.deploymentJwtKey,
-        );
-        (forkedGlobal.scheduler as Scheduler).restore(
-          internal.pendingJobsSnapshot,
-          autoArm,
-        );
-        return createRuntimeFromGlobal<DataModel>(forkedGlobal);
-      },
-    };
-
-    worldSnapshotInternals.set(snapshot, internal);
-    return snapshot;
+    return new WorldSnapshotImpl<DataModel>(internal);
   }
 
-  function takeSnapshot(): WorldSnapshot<DataModel> {
-    if (convexGlobal._disposed) {
+  takeSnapshot<
+    DataModel extends GenericDataModel,
+  >(): WorldSnapshot<DataModel> {
+    if (this._disposed) {
       throw new Error(
         "Cannot take a snapshot of a disposed convexTest instance.",
       );
     }
-    if (tm.isInTransaction()) {
+    if (this.transactionManager.isInTransaction()) {
       throw new Error(
         "Cannot take a snapshot while a transaction is in progress.",
       );
     }
-    if (scheduler.anyFunctionsRunning()) {
+    if (this.scheduler.anyFunctionsRunning()) {
       throw new Error(
         "Cannot take a snapshot while scheduled functions are in progress.",
       );
     }
-    return captureSnapshotUnchecked();
+    return this.captureSnapshotUnchecked<DataModel>();
   }
 
-  function restoreSnapshot(snap: WorldSnapshot<DataModel>): void {
-    if (convexGlobal._disposed) {
+  restoreSnapshot<DataModel extends GenericDataModel>(
+    snap: WorldSnapshot<DataModel>,
+  ): void {
+    if (this._disposed) {
       throw new Error(
         "Cannot restore a snapshot on a disposed convexTest instance.",
       );
     }
-    if (tm.isInTransaction()) {
+    if (this.transactionManager.isInTransaction()) {
       throw new Error(
         "Cannot restore a snapshot while a transaction is in progress.",
       );
     }
-    if (scheduler.anyFunctionsRunning()) {
+    if (this.scheduler.anyFunctionsRunning()) {
       throw new Error(
         "Cannot restore a snapshot while scheduled functions are in progress.",
       );
     }
 
-    const internal = worldSnapshotInternals.get(snap);
+    const internal = WorldSnapshotImpl.getInternal(snap);
     if (internal === undefined) {
       throw new Error(
         "Expected a WorldSnapshot created by convexTest().snapshot().",
       );
     }
 
-    const wasArmed = scheduler.isArmed;
-    scheduler.disarmAllTimers();
+    const wasArmed = this.scheduler.isArmed;
+    this.scheduler.disarmAllTimers();
 
-    for (const existingPath of Array.from(convexGlobal.components.keys())) {
+    for (const existingPath of Array.from(this.components.keys())) {
       if (!internal.componentSnapshots.has(existingPath)) {
-        convexGlobal.components.delete(existingPath);
+        this.components.delete(existingPath);
       }
     }
     for (const [path, compSnap] of internal.componentSnapshots) {
-      const existing = convexGlobal.components.get(path);
+      const existing = this.components.get(path);
       if (existing !== undefined) {
         existing.db.restore(compSnap);
         existing.modules = internal.componentModules.get(path)!;
       } else {
-        const db = new PersistentDatabase(compSnap.schema, path);
-        db.restore(compSnap);
-        convexGlobal.components.set(path, {
-          db,
+        this.components.set(path, {
+          db: PersistentDatabase.fromSnapshot(compSnap),
           modules: internal.componentModules.get(path)!,
         });
       }
     }
 
-    convexGlobal._clockOffsetMs = internal.clockOffsetMs;
-    tm.setLastCommitTs(internal.lastCommitTs);
-    tm.setLimitsConfig(internal.limitsConfig);
-    convexGlobal.sharedCounters = {
+    this._clockOffsetMs = internal.clockOffsetMs;
+    this.transactionManager.setLastCommitTs(internal.lastCommitTs);
+    this.transactionManager.setLimitsConfig(internal.limitsConfig);
+    this.sharedCounters = {
       nextDocIds: new Map(internal.sharedCounters.nextDocIds),
       lastCreationTime: internal.sharedCounters.lastCreationTime,
     };
-    convexGlobal.deploymentJwtKey = internal.deploymentJwtKey;
-    scheduler.restore(
+    this.deploymentJwtKey = internal.deploymentJwtKey;
+    this.scheduler.restore(
       internal.pendingJobsSnapshot,
-      wasArmed || scheduler.autoArmScheduler,
+      wasArmed || this.scheduler.autoArmScheduler,
     );
   }
 
-  function disposeInstance(): void {
-    convexGlobal._disposed = true;
-    scheduler.dispose();
+  dispose(): void {
+    this._disposed = true;
+    this.scheduler.dispose();
   }
 
-  async function asyncDisposeInstance(): Promise<void> {
-    if (!convexGlobal._disposed && scheduler.anyFunctionsRunning()) {
+  async asyncDispose(): Promise<void> {
+    if (!this._disposed && this.scheduler.anyFunctionsRunning()) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          runWithConvexGlobal(convexGlobal, () =>
-            scheduler.finishInProgressScheduledFunctions(),
+          runWithConvexGlobal(this, () =>
+            this.scheduler.finishInProgressScheduledFunctions(),
           ),
           new Promise<void>((resolve) => {
             timer = realSetTimeout(resolve, 500);
@@ -2694,145 +3119,19 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         }
       }
     }
-    disposeInstance();
+    this.dispose();
   }
 
-  async function runRaceOrderLocked(
-    targetGlobal: ConvexGlobal,
-    targetHooks: InternalHooks,
-    candidates: ReadonlyArray<RaceCandidate<DataModel>>,
-    indexMap: readonly number[],
-    throwOnConflict: boolean,
-  ): Promise<RaceOrderResult> {
-    const targetTm = targetGlobal.transactionManager as TransactionManager;
-    const targetScheduler = targetGlobal.scheduler as Scheduler;
-
-    const s0Components = new Map<string, ComponentDbSnapshot>();
-    for (const [path, comp] of targetGlobal.components) {
-      s0Components.set(path, comp.db.snapshot());
-    }
-
-    const restoreAllToS0 = () => {
-      for (const [path, snap] of s0Components) {
-        targetGlobal.components.get(path)!.db.restore(snap);
-      }
-    };
-
-    type TrialCapture = {
-      originalIndex: number;
-      rawResult: unknown;
-      readIntervalsByComponent: Map<string, OccReadInterval[]>;
-      deltasByComponent: Map<string, OccWriteDelta>;
-      stagedJobs: ScheduledJobEntry[];
-      stagedCancels: DocumentId[];
-    };
-
-    const trials: TrialCapture[] = [];
-
-    try {
-      for (let i = 0; i < candidates.length; i++) {
-        restoreAllToS0();
-        const trialLayer = targetTm.beginOccTrial();
-        let rawResult: unknown;
-        try {
-          rawResult = await targetHooks.executeOccCandidate(
-            candidates[i]!,
-            trialLayer,
-          );
-        } catch (err) {
-          targetTm.abortOccTrial(trialLayer);
-          throw err;
-        }
-        const extracted = targetTm.extractOccTrial(trialLayer);
-        trials.push({
-          originalIndex: indexMap[i]!,
-          rawResult,
-          ...extracted,
-        });
-      }
-    } catch (err) {
-      restoreAllToS0();
-      throw err;
-    }
-
-    restoreAllToS0();
-    const committedWriteEntriesByComponent = new Map<string, OccWriteEntry[]>();
-    const committed: RaceOutcomeEntry[] = [];
-    const conflicts: RaceConflictEntry[] = [];
-    const results: RaceOrderResult["results"] = new Array(candidates.length);
-
-    for (let i = 0; i < trials.length; i++) {
-      const trial = trials[i]!;
-      let conflictDetails = null;
-
-      if (i > 0) {
-        for (const [compPath, readIntervals] of trial.readIntervalsByComponent) {
-          const written = committedWriteEntriesByComponent.get(compPath);
-          if (written === undefined || written.length === 0) continue;
-          const compDb = targetGlobal.components.get(compPath)!.db;
-          const found = detectOccConflict(compDb, readIntervals, written);
-          if (found !== null) {
-            conflictDetails = found;
-            break;
-          }
-        }
-      }
-
-      if (conflictDetails !== null) {
-        const occError = new OccConflictError(conflictDetails);
-        if (throwOnConflict) {
-          throw occError;
-        }
-        conflicts.push({ index: trial.originalIndex, error: occError });
-        results[trial.originalIndex] = { status: "conflict", error: occError };
-        continue;
-      }
-
-      const commitTs = targetTm.allocateCommitTs();
-      for (const [compPath, delta] of trial.deltasByComponent) {
-        const compDb = targetGlobal.components.get(compPath)!.db;
-        compDb.applyRebasedDelta(delta, commitTs);
-        let bucket = committedWriteEntriesByComponent.get(compPath);
-        if (bucket === undefined) {
-          bucket = [];
-          committedWriteEntriesByComponent.set(compPath, bucket);
-        }
-        for (let k = 0; k < delta.writeEntries.length; k++) {
-          const entry = delta.writeEntries[k]!;
-          bucket.push({
-            ...entry,
-            newDoc:
-              entry.newDoc === null
-                ? null
-                : (substituteCommitTs(
-                    entry.newDoc,
-                    commitTs,
-                  ) as OccWriteEntry["newDoc"]),
-          });
-        }
-      }
-      targetScheduler.commitExternalJobs(trial.stagedJobs, trial.stagedCancels);
-      const finalResult = substituteCommitTs(trial.rawResult, commitTs);
-      committed.push({ index: trial.originalIndex, result: finalResult });
-      results[trial.originalIndex] = {
-        status: "committed",
-        value: finalResult,
-      };
-    }
-
-    return { committed, conflicts, results };
-  }
-
-  async function runRace(
+  async runRace<DataModel extends GenericDataModel>(
     auth: AuthFake,
     requestOptions: RequestOptions,
     candidates: ReadonlyArray<RaceCandidate<DataModel>>,
     options?: RaceOptions,
   ): Promise<RaceResult> {
-    if (convexGlobal._disposed) {
+    if (this._disposed) {
       throw new Error("Cannot call race() on a disposed convexTest instance.");
     }
-    if (findActiveNestedLock(tm) !== null) {
+    if (findActiveNestedLock(this.transactionManager) !== null) {
       throw new Error("Cannot call race() while a transaction is in progress.");
     }
     if (candidates.length === 0) {
@@ -2842,38 +3141,79 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
     const order = options?.order ?? "declared";
     const throwOnConflict = options?.throwOnConflict ?? false;
 
-    const { declaredResult, reverseSnapshot } = await tm.runWithExclusiveLock(
-      async () => {
-        const snap = order === "both" ? captureSnapshotUnchecked() : null;
-        const declaredHooks = makeHooks(auth, requestOptions);
-        const declaredIndexMap = candidates.map((_, idx) => idx);
+    const declaredCandidates: CapturedRaceCandidate<DataModel>[] =
+      candidates.map((c) => {
+        if (typeof c === "function") {
+          return c;
+        }
+        const [ref, maybeArgs] = c;
+        return {
+          ref,
+          capturedArgs: captureArgsWithFlags(parseArgs(maybeArgs)),
+        };
+      });
+
+    const reverseCandidates: CapturedRaceCandidate<DataModel>[] | null =
+      order === "both"
+        ? declaredCandidates
+            .map((c): CapturedRaceCandidate<DataModel> => {
+              if (typeof c === "function") {
+                return c;
+              }
+              return {
+                ref: c.ref,
+                capturedArgs: c.capturedArgs.normalized
+                  ? {
+                      value: normalizeAndCloneConvexValue(
+                        c.capturedArgs.value,
+                        "nestedArgs",
+                      ),
+                      normalized: true,
+                      knownNoPending: c.capturedArgs.knownNoPending,
+                    }
+                  : c.capturedArgs,
+              };
+            })
+            .reverse()
+        : null;
+
+    const { declaredResult, reverseSnapshot } =
+      await this.transactionManager.runWithExclusiveLock(async () => {
+        const snap =
+          order === "both" ? this.captureSnapshotUnchecked<DataModel>() : null;
+        const declaredHooks = this.makeHooks(auth, requestOptions);
+        const declaredIndexMap = declaredCandidates.map((_, idx) => idx);
         const res = await runRaceOrderLocked(
-          convexGlobal,
+          this,
           declaredHooks,
-          candidates,
+          declaredCandidates,
           declaredIndexMap,
           throwOnConflict,
         );
         return { declaredResult: res, reverseSnapshot: snap };
-      },
-    );
+      });
 
-    if (order !== "both" || reverseSnapshot === null) {
+    if (
+      order !== "both" ||
+      reverseSnapshot === null ||
+      reverseCandidates === null
+    ) {
       return declaredResult;
     }
 
     const forkedRoot = reverseSnapshot.fork({ autoArmScheduler: false });
     const forkedGlobal = getGlobalForAccessor(forkedRoot);
-    const forkedTm = forkedGlobal.transactionManager as TransactionManager;
+    const forkedTm = forkedGlobal.transactionManager;
     try {
-      const reversedCandidates = [...candidates].reverse();
-      const reversedIndexMap = candidates.map((_, idx) => idx).reverse();
+      const reversedIndexMap = declaredCandidates
+        .map((_, idx) => idx)
+        .reverse();
       const reverseOutcome = await runWithConvexGlobal(forkedGlobal, () =>
         forkedTm.runWithExclusiveLock(() =>
           runRaceOrderLocked(
             forkedGlobal,
-            globalMakeHooks.get(forkedGlobal)!(auth, requestOptions),
-            reversedCandidates,
+            forkedGlobal.makeHooks(auth, requestOptions),
+            reverseCandidates,
             reversedIndexMap,
             throwOnConflict,
           ),
@@ -2888,9 +3228,9 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
     }
   }
 
-  async function runProfile<T>(fn: () => Promise<T>): Promise<ProfileReport<T>> {
+  async runProfile<T>(fn: () => Promise<T>): Promise<ProfileReport<T>> {
     const session: ProfileSession = { queries: [], metrics: null };
-    const result = await runWithProfileSession(convexGlobal, session, fn);
+    const result = await runWithProfileSession(this, session, fn);
     let totalRowsScanned = 0;
     let totalRowsReturned = 0;
     let totalBytesRead = 0;
@@ -2915,161 +3255,211 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
     };
   }
 
-  function registerComponent<ComponentApi = unknown>(
+  registerComponent<ComponentApi = unknown>(
     componentPath: string,
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
   ): ComponentApi {
-    if (tm.isInTransaction()) {
+    if (this.transactionManager.isInTransaction()) {
       throw new Error(
         `Cannot register component "${componentPath}" while a transaction is in progress. ` +
           `Register components before running queries or mutations.`,
       );
     }
-    convexGlobal.components.set(componentPath, {
+    this.components.set(componentPath, {
       db: new PersistentDatabase(schema, componentPath),
       modules: moduleCache(glob),
     });
     return componentsGeneric()[componentPath] as unknown as ComponentApi;
   }
-
-  function createAccessor(
-    auth: AuthFake,
-    requestOptions: RequestOptions,
-  ): TestConvexSimForDataModel<DataModel> {
-    const hooks = makeHooks(auth, requestOptions);
-
-    const accessor: TestConvexSimForDataModel<DataModel> = {
-      query: ((fnOrRef: any, ...args: any[]) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          hooks.query(fnOrRef, args[0]),
-        )) as TestConvexForDataModel<DataModel>["query"],
-      mutation: ((fnOrRef: any, ...args: any[]) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          hooks.mutation(fnOrRef, args[0]),
-        )) as TestConvexForDataModel<DataModel>["mutation"],
-      action: ((fnOrRef: any, ...args: any[]) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          hooks.action(fnOrRef, args[0]),
-        )) as TestConvexForDataModel<DataModel>["action"],
-      run: <Output>(handler: any): Promise<Output> =>
-        runWithConvexGlobal(convexGlobal, () => hooks.run<Output>(handler)),
-      runInComponent: <Output>(
-        componentPath: string,
-        handler: (ctx: any) => Promise<Output>,
-      ): Promise<Output> =>
-        runWithConvexGlobal(convexGlobal, () =>
-          hooks.runInComponent<Output>(componentPath, handler, true),
-        ),
-      fetch: (path: string, init?: RequestInit) =>
-        runWithConvexGlobal(convexGlobal, () => hooks.fetch(path, init)),
-      finishInProgressScheduledFunctions: () =>
-        runWithConvexGlobal(convexGlobal, () =>
-          scheduler.finishInProgressScheduledFunctions(),
-        ),
-      finishAllScheduledFunctions: (
-        advanceTimers: () => void,
-        maxIterations?: number,
-      ) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          scheduler.finishAllScheduledFunctions(advanceTimers, maxIterations),
-        ),
-      jwks: () =>
-        runWithConvexGlobal(convexGlobal, () => deploymentJwks(convexGlobal)),
-      withIdentity(identity: Partial<UserIdentity>) {
-        const subject =
-          identity.subject ?? "" + simpleHash(JSON.stringify(identity));
-        const issuer = identity.issuer ?? "https://convex.test";
-        const tokenIdentifier =
-          identity.tokenIdentifier ?? `${issuer}|${subject}`;
-        const fullIdentity = { ...identity, subject, issuer, tokenIdentifier };
-        return createAccessor(
-          new AuthFake(fullIdentity, createTestJwt(fullIdentity)),
-          requestOptions,
-        );
-      },
-      withRequestMetadata(
-        metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
-      ) {
-        return createAccessor(auth, {
-          ip: metadata.ip ?? null,
-          userAgent: metadata.userAgent ?? null,
-        });
-      },
-      advanceTime: (ms: number, options?: { maxSteps?: number }) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          scheduler.advanceTime(ms, options),
-        ),
-      drainScheduled: (options?: { maxSteps?: number }) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          scheduler.drainScheduled(options),
-        ),
-      snapshot: () => takeSnapshot(),
-      restore: (snap: WorldSnapshot<DataModel>) => restoreSnapshot(snap),
-      race: (candidates, options) =>
-        runWithConvexGlobal(convexGlobal, () =>
-          runRace(auth, requestOptions, candidates, options),
-        ),
-      profile: <T>(fn: () => Promise<T>) =>
-        runWithConvexGlobal(convexGlobal, () => runProfile(fn)),
-      explain: <T>(fn: () => Promise<T>) =>
-        runWithConvexGlobal(convexGlobal, () => runProfile(fn)),
-      dispose: () => disposeInstance(),
-      [DISPOSE_SYMBOL]: () => disposeInstance(),
-      [ASYNC_DISPOSE_SYMBOL]: () => asyncDisposeInstance(),
-    };
-
-    accessorToGlobal.set(accessor, convexGlobal);
-    return accessor;
-  }
-
-  globalMakeHooks.set(convexGlobal, makeHooks);
-
-  const rootAccessor = createAccessor(new AuthFake(), DEFAULT_REQUEST_OPTIONS);
-  const root: TestConvexSimRoot<DataModel> = {
-    ...rootAccessor,
-    registerComponent,
-  };
-  accessorToGlobal.set(root, convexGlobal);
-  return root;
 }
 
-function createConvexGlobalSkeleton(
-  components: Map<string, ComponentInfo>,
-  limitsConfig: Partial<TransactionMetrics> | boolean,
-  autoArmScheduler: boolean,
-  sharedCounters: SharedCounters,
-  clockOffsetMs: number,
-  lastCommitTs: bigint,
-  deploymentJwtKey: Promise<DeploymentJwtKey> | null,
-): ConvexGlobal {
-  const convexGlobal: ConvexGlobal = {
-    components,
-    transactionManager: null,
-    scheduler: null,
-    syscall: () => {
-      throw new Error("Syscall bridge not initialized");
+function createAccessor<DataModel extends GenericDataModel>(
+  convexGlobal: ConvexGlobalImpl,
+  hooks: RuntimeHooks,
+): TestConvexSimForDataModel<DataModel> {
+  const scheduler = convexGlobal.scheduler;
+  const auth = hooks._auth;
+  const requestOptions = hooks._requestOptions;
+
+  const accessor: TestConvexSimForDataModel<DataModel> = {
+    query: ((fnOrRef: any, ...args: any[]) =>
+      hooks.query(fnOrRef, args[0])) as TestConvexForDataModel<DataModel>["query"],
+    mutation: ((fnOrRef: any, ...args: any[]) =>
+      hooks.mutation(
+        fnOrRef,
+        args[0],
+      )) as TestConvexForDataModel<DataModel>["mutation"],
+    action: ((fnOrRef: any, ...args: any[]) =>
+      hooks.action(
+        fnOrRef,
+        args[0],
+      )) as TestConvexForDataModel<DataModel>["action"],
+    run: <Output>(handler: any): Promise<Output> => hooks.run<Output>(handler),
+    runInComponent: <Output>(
+      componentPath: string,
+      handler: (ctx: any) => Promise<Output>,
+    ): Promise<Output> => hooks.runInComponent<Output>(componentPath, handler, true),
+    fetch: (path: string, init?: RequestInit) => hooks.fetch(path, init),
+    finishInProgressScheduledFunctions: () =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.finishInProgressScheduledFunctions(),
+      ),
+    finishAllScheduledFunctions: (
+      advanceTimers: () => void,
+      maxIterations?: number,
+    ) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.finishAllScheduledFunctions(advanceTimers, maxIterations),
+      ),
+    jwks: () =>
+      runWithConvexGlobal(convexGlobal, () => deploymentJwks(convexGlobal)),
+    withIdentity: (identity: Partial<UserIdentity>) => {
+      const subject =
+        identity.subject ?? "" + simpleHash(JSON.stringify(identity));
+      const issuer = identity.issuer ?? "https://convex.test";
+      const tokenIdentifier =
+        identity.tokenIdentifier ?? `${issuer}|${subject}`;
+      const fullIdentity = { ...identity, subject, issuer, tokenIdentifier };
+      return createAccessor<DataModel>(
+        convexGlobal,
+        convexGlobal.makeHooks(
+          new AuthFake(fullIdentity, createTestJwt(fullIdentity)),
+          requestOptions,
+        ),
+      );
     },
-    asyncSyscall: async () => {
-      throw new Error("Async syscall bridge not initialized");
-    },
-    jsSyscall: async () => {
-      throw new Error("JS syscall bridge not initialized");
-    },
-    deploymentJwtKey,
-    sharedCounters,
-    _clockOffsetMs: clockOffsetMs,
-    _disposed: false,
-    _failureListeners: new Set(),
+    withRequestMetadata: (
+      metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
+    ) =>
+      createAccessor<DataModel>(
+        convexGlobal,
+        convexGlobal.makeHooks(auth, {
+          ip: metadata.ip ?? null,
+          userAgent: metadata.userAgent ?? null,
+        }),
+      ),
+    advanceTime: (ms: number, options?: { maxSteps?: number }) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.advanceTime(ms, options),
+      ),
+    drainScheduled: (options?: { maxSteps?: number }) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.drainScheduled(options),
+      ),
+    snapshot: () => convexGlobal.takeSnapshot<DataModel>(),
+    restore: (snap: WorldSnapshot<DataModel>) =>
+      convexGlobal.restoreSnapshot(snap),
+    race: (candidates, options) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        convexGlobal.runRace(auth, requestOptions, candidates, options),
+      ),
+    profile: <T>(fn: () => Promise<T>) => convexGlobal.runProfile(fn),
+    explain: <T>(fn: () => Promise<T>) => convexGlobal.runProfile(fn),
+    dispose: () => convexGlobal.dispose(),
+    [DISPOSE_SYMBOL]: () => convexGlobal.dispose(),
+    [ASYNC_DISPOSE_SYMBOL]: () => convexGlobal.asyncDispose(),
   };
 
-  const tm = new TransactionManager(convexGlobal, limitsConfig);
-  tm.setLastCommitTs(lastCommitTs);
-  convexGlobal.transactionManager = tm;
-  convexGlobal.scheduler = new Scheduler(convexGlobal, autoArmScheduler);
+  rawDefineProperty(accessor, ACCESSOR_GLOBAL_SYMBOL, { value: convexGlobal });
+  return accessor;
+}
 
-  ensureGlobalProxy();
-  return convexGlobal;
+function createRootAccessor<DataModel extends GenericDataModel>(
+  convexGlobal: ConvexGlobalImpl,
+  hooks: RuntimeHooks,
+): TestConvexSimRoot<DataModel> {
+  const scheduler = convexGlobal.scheduler;
+  const auth = hooks._auth;
+  const requestOptions = hooks._requestOptions;
+
+  const root: TestConvexSimRoot<DataModel> = {
+    query: ((fnOrRef: any, ...args: any[]) =>
+      hooks.query(fnOrRef, args[0])) as TestConvexForDataModel<DataModel>["query"],
+    mutation: ((fnOrRef: any, ...args: any[]) =>
+      hooks.mutation(
+        fnOrRef,
+        args[0],
+      )) as TestConvexForDataModel<DataModel>["mutation"],
+    action: ((fnOrRef: any, ...args: any[]) =>
+      hooks.action(
+        fnOrRef,
+        args[0],
+      )) as TestConvexForDataModel<DataModel>["action"],
+    run: <Output>(handler: any): Promise<Output> => hooks.run<Output>(handler),
+    runInComponent: <Output>(
+      componentPath: string,
+      handler: (ctx: any) => Promise<Output>,
+    ): Promise<Output> => hooks.runInComponent<Output>(componentPath, handler, true),
+    fetch: (path: string, init?: RequestInit) => hooks.fetch(path, init),
+    finishInProgressScheduledFunctions: () =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.finishInProgressScheduledFunctions(),
+      ),
+    finishAllScheduledFunctions: (
+      advanceTimers: () => void,
+      maxIterations?: number,
+    ) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.finishAllScheduledFunctions(advanceTimers, maxIterations),
+      ),
+    jwks: () =>
+      runWithConvexGlobal(convexGlobal, () => deploymentJwks(convexGlobal)),
+    withIdentity: (identity: Partial<UserIdentity>) => {
+      const subject =
+        identity.subject ?? "" + simpleHash(JSON.stringify(identity));
+      const issuer = identity.issuer ?? "https://convex.test";
+      const tokenIdentifier =
+        identity.tokenIdentifier ?? `${issuer}|${subject}`;
+      const fullIdentity = { ...identity, subject, issuer, tokenIdentifier };
+      return createAccessor<DataModel>(
+        convexGlobal,
+        convexGlobal.makeHooks(
+          new AuthFake(fullIdentity, createTestJwt(fullIdentity)),
+          requestOptions,
+        ),
+      );
+    },
+    withRequestMetadata: (
+      metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
+    ) =>
+      createAccessor<DataModel>(
+        convexGlobal,
+        convexGlobal.makeHooks(auth, {
+          ip: metadata.ip ?? null,
+          userAgent: metadata.userAgent ?? null,
+        }),
+      ),
+    advanceTime: (ms: number, options?: { maxSteps?: number }) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.advanceTime(ms, options),
+      ),
+    drainScheduled: (options?: { maxSteps?: number }) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        scheduler.drainScheduled(options),
+      ),
+    snapshot: () => convexGlobal.takeSnapshot<DataModel>(),
+    restore: (snap: WorldSnapshot<DataModel>) =>
+      convexGlobal.restoreSnapshot(snap),
+    race: (candidates, options) =>
+      runWithConvexGlobal(convexGlobal, () =>
+        convexGlobal.runRace(auth, requestOptions, candidates, options),
+      ),
+    profile: <T>(fn: () => Promise<T>) => convexGlobal.runProfile(fn),
+    explain: <T>(fn: () => Promise<T>) => convexGlobal.runProfile(fn),
+    dispose: () => convexGlobal.dispose(),
+    [DISPOSE_SYMBOL]: () => convexGlobal.dispose(),
+    [ASYNC_DISPOSE_SYMBOL]: () => convexGlobal.asyncDispose(),
+    registerComponent: <ComponentApi = unknown>(
+      componentPath: string,
+      schema: SchemaDefinition<GenericSchema, boolean>,
+      glob: Record<string, () => Promise<any>>,
+    ): ComponentApi =>
+      convexGlobal.registerComponent<ComponentApi>(componentPath, schema, glob),
+  };
+
+  rawDefineProperty(root, ACCESSOR_GLOBAL_SYMBOL, { value: convexGlobal });
+  return root;
 }
 
 function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
@@ -3081,7 +3471,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
   const components = new Map<string, ComponentInfo>([
     [ROOT_COMPONENT_PATH, { db: rootDb, modules }],
   ]);
-  const convexGlobal = createConvexGlobalSkeleton(
+  const convexGlobal = new ConvexGlobalImpl(
     components,
     limitsConfig,
     true,
@@ -3093,8 +3483,9 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     0n,
     null,
   );
-  return createRuntimeFromGlobal<DataModelFromSchemaDefinition<SchemaDef>>(
+  return createRootAccessor<DataModelFromSchemaDefinition<SchemaDef>>(
     convexGlobal,
+    convexGlobal.defaultHooks,
   );
 }
 
@@ -3381,8 +3772,13 @@ export function onScheduledFunctionFailed(
   }
   const convexGlobal = getGlobalForAccessor(tOrListener);
   const listener = maybeListener!;
-  convexGlobal._failureListeners.add(listener);
+  let listeners = convexGlobal._failureListeners;
+  if (listeners === null) {
+    listeners = new Set();
+    convexGlobal._failureListeners = listeners;
+  }
+  listeners.add(listener);
   return () => {
-    convexGlobal._failureListeners.delete(listener);
+    convexGlobal._failureListeners?.delete(listener);
   };
 }

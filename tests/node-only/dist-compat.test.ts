@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -166,5 +166,20 @@ describe("built dist compatibility", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test("built dist/index.js uses native #private fields and avoids downleveled helpers, node:buffer, eval, and new Function", () => {
+    const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+    const distIndexPath = join(repoRoot, "dist", "index.js");
+    expect(existsSync(distIndexPath)).toBe(true);
+    const source = readFileSync(distIndexPath, "utf8");
+
+    expect(source).toContain("#internal");
+    expect(source).toContain("#syscallBridge");
+    expect(source).not.toContain("__privateGet");
+    expect(source).not.toContain("__privateSet");
+    expect(source).not.toContain("node:buffer");
+    expect(source).not.toMatch(/\beval\s*\(/);
+    expect(source).not.toMatch(/\bnew\s+Function\b/);
   });
 });

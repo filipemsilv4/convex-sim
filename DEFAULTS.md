@@ -31,6 +31,7 @@ A forked instance's pending scheduled jobs execute as soon as you call `t.advanc
 Both `t.advanceTime(ms, options)` and `t.drainScheduled(options)` default to **`maxSteps: 10_000`**.
 
 - If a self-rescheduling job chain executes more than `maxSteps` scheduled functions in a single call, `convex-sim` aborts with a descriptive error instead of hanging the test worker.
+- `advanceTime()` tracks the real clock plus a virtual offset; use fake timers (`vi.useFakeTimers()`) when asserting exact 1 ms boundary timing.
 - Override for legitimately long job chains:
 
 ```ts
@@ -88,6 +89,9 @@ In the cases below, stock `convex-test@0.0.76` diverges from real `convex-local-
 | **12** | Long-delay timers (`> 2^31 - 1` ms / ~24.8 days) | Overflows Node/JS 32-bit `setTimeout` delay and fires immediately | Stays pending via timer chunking until the scheduled timestamp is actually reached |
 | **13** | Own `"__proto__"` keys on documents and objects | Mutates object prototypes or drops own `"__proto__"` fields during serialization | Preserves own `"__proto__"` properties safely via `Object.defineProperty` without prototype pollution |
 | **14** | `endCursor` pagination when the row at `endCursor` is deleted | Sets `isDone: true` and `continueCursor: "_end_cursor"` even when later rows exist | Preserves `isDone: false` and `continueCursor: endCursor` (matching `convex-local-backend`) |
+| **15** | `NaN` `_creationTime` index ordering | Falls through to `_id` tie-breaking cleanly | Falls through to `_id` tie-breaking instead of colliding in secondary and `by_creation_time` comparators |
+| **16** | Generated `_id` counter scope | Uses one shared counter across all tables | Uses one counter per table (starting at `10000` per table) for bounded ID pooling and O(1) lookup |
+| **17** | Sparse arrays (`[1, , 2]`) in values | Serializes empty holes as `null` | Rejects sparse array holes as unsupported `undefined` values |
 
 ---
 

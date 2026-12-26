@@ -621,4 +621,387 @@ describe("drop-in compatibility: runInComponent, nested error serialization, mod
       normalizeAndCloneConvexValue(Symbol("tok"), "insert"),
     ).toThrow(/^Symbol "Symbol\(tok\)" is not a supported Convex type\.$/);
   });
+
+  test("destructured accessor methods work detached on convexTest, withIdentity, withRequestMetadata, and snapshot.fork", async () => {
+    const authApi = (anyApi as any).authCheck;
+    const authModules = {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/items.js": async () => itemsModule,
+      "./convex/authCheck.js": async () => ({
+        whoami: mutationGeneric({
+          args: {},
+          handler: async (ctx) => {
+            const identity = await ctx.auth.getUserIdentity();
+            const meta = await ctx.meta.getRequestMetadata();
+            return {
+              subject: identity?.subject ?? null,
+              ip: meta.ip,
+              userAgent: meta.userAgent,
+            };
+          },
+        }),
+        whoamiQuery: queryGeneric({
+          args: {},
+          handler: async (ctx) => {
+            const identity = await ctx.auth.getUserIdentity();
+            return { subject: identity?.subject ?? null };
+          },
+        }),
+      }),
+    };
+
+    const t = convexTest(schema, authModules);
+    try {
+      const {
+        query,
+        mutation,
+        run,
+        withIdentity,
+        withRequestMetadata,
+        snapshot,
+      } = t;
+      const id = await mutation(itemsApi.add, { name: "detached", rank: 10 });
+      const fetched = await query(itemsApi.getById, { id });
+      expect(fetched?.name).toBe("detached");
+
+      const runCount = await run(async (ctx) => {
+        const rows = await ctx.db.query("items").collect();
+        return rows.length;
+      });
+      expect(runCount).toBe(1);
+
+      const asAlice = withIdentity({ subject: "alice-sub" });
+      const {
+        query: aliceQuery,
+        mutation: aliceMutation,
+        run: aliceRun,
+        withRequestMetadata: aliceWithMeta,
+      } = asAlice;
+      await aliceMutation(itemsApi.add, { name: "alice-item", rank: 20 });
+      const aliceInfo = await aliceQuery(authApi.whoamiQuery, {});
+      expect(aliceInfo.subject).toBe("alice-sub");
+      const aliceRunSubject = await aliceRun(
+        async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? null,
+      );
+      expect(aliceRunSubject).toBe("alice-sub");
+
+      const withMeta = withRequestMetadata({
+        ip: "10.20.30.40",
+        userAgent: "detached-ua",
+      });
+      const {
+        mutation: metaMutation,
+        run: metaRun,
+        withIdentity: metaWithId,
+      } = withMeta;
+      const metaInfo = await metaMutation(authApi.whoami, {});
+      expect(metaInfo).toEqual({
+        subject: null,
+        ip: "10.20.30.40",
+        userAgent: "detached-ua",
+      });
+      const metaRunIp = await metaRun(
+        async (ctx) => (await ctx.meta.getRequestMetadata()).ip,
+      );
+      expect(metaRunIp).toBe("10.20.30.40");
+
+      const combinedFromAlice = aliceWithMeta({
+        ip: "192.0.2.1",
+        userAgent: "alice-ua",
+      });
+      const combinedFromMeta = metaWithId({ subject: "bob-sub" });
+      expect(await combinedFromAlice.mutation(authApi.whoami, {})).toEqual({
+        subject: "alice-sub",
+        ip: "192.0.2.1",
+        userAgent: "alice-ua",
+      });
+      expect(await combinedFromMeta.mutation(authApi.whoami, {})).toEqual({
+        subject: "bob-sub",
+        ip: "10.20.30.40",
+        userAgent: "detached-ua",
+      });
+
+      const snap = snapshot();
+      const forked = snap.fork();
+      try {
+        const {
+          query: forkQuery,
+          mutation: forkMutation,
+          run: forkRun,
+          withIdentity: forkWithId,
+          withRequestMetadata: forkWithMeta,
+        } = forked;
+        await forkMutation(itemsApi.add, { name: "fork-only", rank: 30 });
+        const forkRows = await forkQuery(itemsApi.listByRank, { minRank: 0 });
+        expect(forkRows.map((r: any) => r.name)).toEqual([
+          "detached",
+          "alice-item",
+          "fork-only",
+        ]);
+        const parentRows = await query(itemsApi.listByRank, { minRank: 0 });
+        expect(parentRows.map((r: any) => r.name)).toEqual([
+          "detached",
+          "alice-item",
+        ]);
+        expect(
+          await forkRun(async (ctx) => (await ctx.db.query("items").collect()).length),
+        ).toBe(3);
+        expect(
+          await forkWithId({ subject: "fork-user" })
+            .withRequestMetadata({ ip: "198.51.100.7", userAgent: "fork-ua" })
+            .mutation(authApi.whoami, {}),
+        ).toEqual({
+          subject: "fork-user",
+          ip: "198.51.100.7",
+          userAgent: "fork-ua",
+        });
+        expect(
+          await forkWithMeta({ ip: "203.0.113.9" }).mutation(authApi.whoami, {}),
+        ).toEqual({
+          subject: null,
+          ip: "203.0.113.9",
+          userAgent: null,
+        });
+      } finally {
+        forked.dispose();
+      }
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("spreading accessor preserves callable methods and does not copy internal owner brand", async () => {
+    const t = convexTest(schema, modules);
+    try {
+      const spread = { ...t, extra: 1 };
+      expect(spread.extra).toBe(1);
+
+      const nonEnumerableSymbolsOnT = Object.getOwnPropertySymbols(t).filter(
+        (sym) => Object.getOwnPropertyDescriptor(t, sym)?.enumerable === false,
+      );
+      expect(nonEnumerableSymbolsOnT.length).toBeGreaterThan(0);
+      const symbolsOnSpread = Object.getOwnPropertySymbols(spread);
+      for (const sym of nonEnumerableSymbolsOnT) {
+        expect(symbolsOnSpread).not.toContain(sym);
+      }
+
+      const nonEnumerableNamesOnT = Object.getOwnPropertyNames(t).filter(
+        (name) => Object.getOwnPropertyDescriptor(t, name)?.enumerable === false,
+      );
+      const namesOnSpread = Object.getOwnPropertyNames(spread);
+      for (const name of nonEnumerableNamesOnT) {
+        expect(namesOnSpread).not.toContain(name);
+      }
+
+      const id = await spread.mutation(itemsApi.add, {
+        name: "via-spread",
+        rank: 7,
+      });
+      const fetched = await spread.query(itemsApi.getById, { id });
+      expect(fetched?.name).toBe("via-spread");
+      const count = await spread.run(
+        async (ctx) => (await ctx.db.query("items").collect()).length,
+      );
+      expect(count).toBe(1);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("existing convexTest instances snapshot schema.tables against later add/replace/delete mutations", async () => {
+    const s = defineSchema({
+      foo: defineTable({ x: v.string() }),
+    });
+    const mods = { "./convex/_generated/api.js": async () => ({}) };
+    const tCold = convexTest(s, mods);
+    const tWarm = convexTest(s, mods);
+    try {
+      await tWarm.run((ctx) => ctx.db.insert("foo", { x: "warm" }));
+
+      (s.tables as any).foo = defineTable({ x: v.number() });
+      (s.tables as any).bar = defineTable({ y: v.number() });
+
+      await tCold.run((ctx) => ctx.db.insert("foo", { x: "still-string" }));
+      await tWarm.run((ctx) => ctx.db.insert("foo", { x: "still-string" }));
+      await tCold.run((ctx) => (ctx.db as any).insert("bar", { y: "undeclared" }));
+
+      delete (s.tables as any).foo;
+      await expect(
+        tCold.run((ctx) => (ctx.db as any).insert("foo", { x: 123 })),
+      ).rejects.toThrow(/Expected `string`/);
+
+      const tNew = convexTest(s, mods);
+      try {
+        await expect(
+          tNew.run((ctx) => (ctx.db as any).insert("bar", { y: "bad" })),
+        ).rejects.toThrow(/Expected `number`/);
+      } finally {
+        tNew.dispose();
+      }
+    } finally {
+      tCold.dispose();
+      tWarm.dispose();
+    }
+  });
+
+  test("malformed live validators throw synchronously at convexTest(schema)", () => {
+    const mods = { "./convex/_generated/api.js": async () => ({}) };
+
+    const badArraySchema = defineSchema({
+      foo: defineTable({ tags: v.array({ name: v.string() } as any) }),
+    });
+    expect(() => convexTest(badArraySchema, mods)).toThrow();
+
+    const badArrayNoVal = defineSchema(
+      { foo: defineTable({ tags: v.array({ name: v.string() } as any) }) },
+      { schemaValidation: false },
+    );
+    expect(() => convexTest(badArrayNoVal, mods)).toThrow();
+
+    const badBigIntSchema = defineSchema({
+      foo: defineTable({ x: v.literal(2n ** 63n) }),
+    });
+    expect(() => convexTest(badBigIntSchema, mods)).toThrow(
+      /does not fit into a 64-bit signed integer/,
+    );
+
+    const badBigIntNoVal = defineSchema(
+      { foo: defineTable({ x: v.literal(2n ** 63n) }) },
+      { schemaValidation: false },
+    );
+    expect(() => convexTest(badBigIntNoVal, mods)).toThrow(
+      /does not fit into a 64-bit signed integer/,
+    );
+  });
+
+  test("duplicate index names keep first entry and invalid late index names stay isolated", async () => {
+    const mods = { "./convex/_generated/api.js": async () => ({}) };
+
+    const dupSchema = defineSchema({
+      foo: defineTable({ x: v.string(), y: v.number() })
+        .index("by_x", ["x"])
+        .index("by_x", ["y"]),
+    });
+    const tDup = convexTest(dupSchema, mods);
+    try {
+      await tDup.run((ctx) => ctx.db.insert("foo", { x: "a", y: 1 }));
+      const found = await tDup.run((ctx) =>
+        ctx.db
+          .query("foo")
+          .withIndex("by_x", (q: any) => q.eq("x", "a"))
+          .collect(),
+      );
+      expect(found).toHaveLength(1);
+    } finally {
+      tDup.dispose();
+    }
+
+    const lateSchema = defineSchema({
+      foo: defineTable({ x: v.string(), y: v.number() }).index("by_x", ["x"]),
+    });
+    const tLate1 = convexTest(lateSchema, mods);
+    try {
+      await tLate1.run(async (ctx) => {
+        await ctx.db.insert("foo", { x: "b", y: 1 });
+        await ctx.db.insert("foo", { x: "a", y: 2 });
+      });
+      const before = await tLate1.run((ctx) =>
+        ctx.db.query("foo").withIndex("by_x").collect(),
+      );
+      expect(before.map((r) => r.x)).toEqual(["a", "b"]);
+
+      lateSchema.tables.foo.index("by_x", ["y"]);
+      const tLate2 = convexTest(lateSchema, mods);
+      try {
+        await tLate2.run(async (ctx) => {
+          await ctx.db.insert("foo", { x: "b", y: 1 });
+          await ctx.db.insert("foo", { x: "a", y: 2 });
+        });
+        const rows = await tLate2.run((ctx) =>
+          ctx.db.query("foo").withIndex("by_x").collect(),
+        );
+        expect(rows.map((r) => r.x)).toEqual(["a", "b"]);
+      } finally {
+        tLate2.dispose();
+      }
+
+      lateSchema.tables.foo.index("$bad", ["x"]);
+      const afterValid = await tLate1.run((ctx) =>
+        ctx.db.query("foo").withIndex("by_x").collect(),
+      );
+      expect(afterValid.map((r) => r.x)).toEqual(["a", "b"]);
+
+      await expect(
+        tLate1.run((ctx) =>
+          ctx.db.query("foo").withIndex("$bad" as any).collect(),
+        ),
+      ).rejects.toThrow(/Index names must be valid identifiers/);
+
+      expect(() => convexTest(lateSchema, mods)).toThrow(
+        /Index names must be valid identifiers/,
+      );
+    } finally {
+      tLate1.dispose();
+    }
+  });
+
+  test("discriminated v.union handles constructor and toString literal field names safely", async () => {
+    const unionSchema = defineSchema({
+      u: defineTable(
+        v.union(
+          v.object({ constructor: v.literal("a") }),
+          v.object({ b: v.string() }),
+        ),
+      ),
+      u2: defineTable(
+        v.union(
+          v.object({ toString: v.literal("k") }),
+          v.object({ c: v.number() }),
+        ),
+      ),
+    });
+    const t = convexTest(unionSchema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        const id1 = await ctx.db.insert("u", { b: "x" });
+        const id2 = await ctx.db.insert("u", { constructor: "a" });
+        const id3 = await ctx.db.insert("u2", { c: 42 });
+        const id4 = await ctx.db.insert("u2", { toString: "k" });
+        expect(((await ctx.db.get(id1)) as any)?.b).toBe("x");
+        expect(((await ctx.db.get(id2)) as any)?.constructor).toBe("a");
+        expect(((await ctx.db.get(id3)) as any)?.c).toBe(42);
+        expect(((await ctx.db.get(id4)) as any)?.toString).toBe("k");
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("search index tokenization lowercases per word for Greek final sigma before U+FEFF", async () => {
+    const searchSchema = defineSchema({
+      docs: defineTable({ text: v.string() }).searchIndex("by_text", {
+        searchField: "text",
+      }),
+    });
+    const t = convexTest(searchSchema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        await ctx.db.insert("docs", { text: "ΑΣ\uFEFFΒ" });
+      });
+      const matches = await t.query((ctx) =>
+        ctx.db
+          .query("docs")
+          .withSearchIndex("by_text", (q) => q.search("text", "ΑΣ"))
+          .collect(),
+      );
+      expect(matches).toHaveLength(1);
+      expect(matches[0]!.text).toBe("ΑΣ\uFEFFΒ");
+    } finally {
+      t.dispose();
+    }
+  });
 });

@@ -5,6 +5,35 @@ All notable changes to `convex-sim` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 `convex-sim` uses `<convexMajor>.<convexMinor>.<ourPatch>` versioning: `MAJOR.MINOR` tracks the targeted `convex` SDK minor release, and `PATCH` increments for `convex-sim` fixes and upstream `convex-test` conformance updates.
 
+## [1.52.2] - 2026-12-26
+
+### Performance & Memory
+
+- **Eliminated old-space `WeakMap` minor-GC promotion (`src/harness/runtime.ts`, `src/harness/context.ts`, `scripts/check-slop.mjs`):**
+  - Removed the three per-world module-level `WeakMap`s (`accessorToGlobal`, `globalMakeHooks`, `worldSnapshotInternals`) in favor of native ES2023 `#private` fields on internal classes (`RuntimeHooks`, `ConvexGlobalImpl`, `WorldSnapshotImpl`) and a non-enumerable `Symbol` brand on public accessors (preserving own, enumerable, `this`-free methods for destructuring and `{ ...t }`). Cuts 500-test multi-component drop-in `ΔRSS` by ~85% (now lower than stock `convex-test@0.0.76`) and adds a static AST guardrail in `scripts/check-slop.mjs` forbidding new per-world/per-call `WeakMap`s.
+- **Lazy runtime, scheduler, and direct-AST schema compilation (`src/harness/scheduler.ts`, `src/engine/validators.ts`):**
+  - Converted all 9 `Scheduler` collections to lazy allocation with an integer `_txDepth`, depth-tagged nested staging, and a frozen `EMPTY_SCHEDULER_SNAPSHOT` singleton.
+  - Lazily instantiate `SyscallBridge` on first syscall and validate `defineSchema()` synchronously directly on the live validator AST (skipping eager `.export()` across large schemas; `~11x` faster cold 270-table schema parse) with lazy per-table `CompiledTableMeta` and `WritePlan`.
+- **Zero-copy CoW snapshots, shared/delta lazy indexes, and direct leaf scans (`src/engine/btree.ts`, `src/engine/database.ts`, `src/harness/fastCtx.ts`):**
+  - Added `freeze()`, `rangeSnapshot()`, append-aware leaf splitting, and a cleared module-level `SHARED_INSERT_SCRATCH` to `PersistentBTree` and `StringBTree`.
+  - Added `PersistentDatabase.fromSnapshot()` and zero-copy CoW `snapshot()` / `fork()` / `restore()`, plus shared and incremental delta lazy index materialization across forks (with automatic `baseTable`/`deltaIds` memory-pin clearing at `>25%` delta or full materialization).
+  - Added direct B+Tree leaf scanning for `collect()` / `take()` when no uncommitted overlay writes exist, monomorphic `fastCtx` object layouts, allocation-free global proxy identity checks (`__lookupGetter__`/`__lookupSetter__`), CoW global override caching, and single-ALS-entry top-level UDF execution.
+- **Unified CSP-safe value pipeline, compiled filters, and bounded ID pooling (`src/engine/values.ts`, `src/engine/filters.ts`, `src/engine/intrinsics.ts`):**
+  - Added a bounded key-shape trie (`<= 2,048` nodes) with `null`-only pre-sorted templates (`sortedTemplate`), fused single-pass validated writes, `{ ...doc }` read cloning, smaller `DocEntry` layout, bounded `internNestedKeys` caching, compiled CSP-safe `.filter()` and `withSearchIndex` evaluators, bounded generated document ID pooling (`<= 16,384`) with O(1) `validIdToTable`, dynamic `globalThis.Buffer?.byteLength` (zero `node:buffer` import; pure-JS surrogate-exact fallback), and centralized same-realm intrinsics in `src/engine/intrinsics.ts`.
+
+### Fixed
+
+- **Single-read getter invariant & re-entrant normalization (`src/engine/values.ts`, `src/engine/database.ts`, `src/harness/runtime.ts`, `src/harness/fastCtx.ts`):**
+  - Strictly read property getters once across `insert`, `replace`, `patch`, `args`, `return`, `nestedReturn`, `convexError`, and `ctx.scheduler.runAfter`/`runAt`, including on circular inputs (first-pass reusable `AncestorTracker` reporting `.self` without stack overflow), throwing getters, and schema/validation fallbacks (preserving unmutated `"original object"` error text and never wasting document IDs or `_creationTime`).
+  - Made in-flight normalization metadata re-entrancy-safe so getters calling `t.mutation()`/`t.query()` cannot clobber `hadPending` (`commitTs`) or `size`, and re-checked target document state after user getters run in `db.patch` / `db.replace`.
+- **Query, index, and schema parity (`src/engine/validators.ts`, `src/engine/database.ts`, `src/engine/filters.ts`):**
+  - Fixed `NaN` `_creationTime` tie-breaking in secondary and `by_creation_time` index comparators.
+  - Observed late `.index()` / `.searchIndex()` / `.vectorIndex()` additions on both existing and newly created `convexTest(schema)` instances while snapshotting `schema.tables` at construction time, keeping the first entry on duplicate index names (matching `convex-test@0.0.76`), validating malformed live validators synchronously, and supporting `constructor`/`toString` literal fields in discriminated `v.union`.
+  - Fixed chained `.limit()`/`.take()` tightening, sequential `.limit().filter()` operator ordering, non-positive/`NaN` limits in `collect()`/`first()`/`unique()`, `profileOut` recording strictly after `onRead` limit checks, and per-word lowercasing in search tokenization.
+- **Cross-world isolation & `t.profile()` lifecycle (`src/harness/runtime.ts`, `src/harness/fastCtx.ts`, `src/harness/context.ts`):**
+  - Guarded all `AsyncLocalStorage` frame lookups by `convexGlobal` identity so concurrent `convexTest()` worlds never leak `auth`, component auth, `requestMetadata`, `pagination`, or `storage` state across instances.
+  - Fixed `t.profile()` continuations outliving their outer UDF frame so global reads/writes fall through safely to base globals instead of throwing or reading stale overrides.
+
 ## [1.52.1] - 2026-12-26
 
 ### Fixed

@@ -13,7 +13,6 @@ export type StoredDocument = Record<string, Value> & {
 export interface DocEntry {
   readonly doc: StoredDocument;
   readonly size: number;
-  readonly isFlat: boolean;
   readonly nestedKeys: readonly string[] | null;
 }
 

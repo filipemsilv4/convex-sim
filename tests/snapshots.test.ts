@@ -630,4 +630,203 @@ describe("Row-count-independent O(tables) snapshots, branching forks, restore, a
       errSpy.mockRestore();
     }
   });
+
+  test("fork shared lazy index and CoW isolation hold across >= 1,000 rows including delta-index and > 25% delta clearing paths", async () => {
+    const bigSchema = defineSchema({
+      rows: defineTable({
+        cat: v.string(),
+        rank: v.number(),
+        label: v.string(),
+      })
+        .index("by_cat_rank", ["cat", "rank"])
+        .index("by_rank", ["rank"]),
+    });
+
+    const t = convexTest({
+      schema: bigSchema,
+      modules: { "./convex/_generated/api.js": async () => ({}) },
+      transactionLimits: false,
+    });
+    const cats = ["a", "b", "c", "d"] as const;
+
+    const baseIds: any[] = [];
+    let forkUntouched: ReturnType<typeof t.snapshot> extends { fork: () => infer F } ? F : never;
+    let forkSmallDelta: typeof forkUntouched | null = null;
+    let forkOverflowDelta: typeof forkUntouched | null = null;
+    let forkNested: typeof forkUntouched | null = null;
+
+    try {
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 1200; i++) {
+          const id = await ctx.db.insert("rows", {
+            cat: cats[i % cats.length]!,
+            rank: i,
+            label: `base-${i}`,
+          });
+          baseIds.push(id);
+        }
+      });
+
+      const baseSnap = t.snapshot();
+      forkUntouched = baseSnap.fork();
+      forkSmallDelta = baseSnap.fork();
+      forkOverflowDelta = baseSnap.fork();
+
+      await forkSmallDelta.run(async (ctx) => {
+        for (let i = 0; i < 5; i++) {
+          await ctx.db.insert("rows", {
+            cat: "a",
+            rank: 10_000 + i,
+            label: `small-ins-${i}`,
+          });
+        }
+        for (let i = 0; i < 5; i++) {
+          await ctx.db.patch(baseIds[i * 4], {
+            rank: 20_000 + i,
+            label: `small-patch-${i}`,
+          });
+        }
+        for (let i = 5; i < 8; i++) {
+          await ctx.db.replace(baseIds[i * 4], {
+            cat: "b",
+            rank: 30_000 + i,
+            label: `small-rep-${i}`,
+          });
+        }
+        await ctx.db.delete(baseIds[32]);
+        await ctx.db.delete(baseIds[36]);
+      });
+
+      const smallSnap = forkSmallDelta.snapshot();
+      forkNested = smallSnap.fork();
+
+      await forkNested.run(async (ctx) => {
+        await ctx.db.insert("rows", {
+          cat: "a",
+          rank: 99_999,
+          label: "nested-only",
+        });
+        await ctx.db.delete(baseIds[0]);
+      });
+
+      await forkOverflowDelta.run(async (ctx) => {
+        for (let i = 0; i < 360; i++) {
+          if (i % 3 === 0) {
+            await ctx.db.patch(baseIds[i], {
+              rank: 50_000 + i,
+              label: `overflow-patch-${i}`,
+            });
+          } else if (i % 3 === 1) {
+            await ctx.db.replace(baseIds[i], {
+              cat: "d",
+              rank: 60_000 + i,
+              label: `overflow-rep-${i}`,
+            });
+          } else {
+            await ctx.db.delete(baseIds[i]);
+          }
+        }
+      });
+
+      const untouchedAll = await forkUntouched.query((ctx) =>
+        ctx.db.query("rows").collect(),
+      );
+      expect(untouchedAll).toHaveLength(1200);
+      const untouchedCatA = await forkUntouched.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .collect(),
+      );
+      expect(untouchedCatA).toHaveLength(300);
+      expect(untouchedCatA[0]!.label).toBe("base-0");
+      expect(untouchedCatA[299]!.label).toBe("base-1196");
+
+      const smallCatA = await forkSmallDelta.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .collect(),
+      );
+      expect(smallCatA).toHaveLength(300 + 5 - 3 - 2);
+      expect(smallCatA.slice(-5).map((r) => r.label)).toEqual([
+        "small-patch-0",
+        "small-patch-1",
+        "small-patch-2",
+        "small-patch-3",
+        "small-patch-4",
+      ]);
+      const smallTop3Desc = await forkSmallDelta.query((ctx) =>
+        ctx.db.query("rows").order("desc").take(3),
+      );
+      expect(smallTop3Desc.map((r) => r.label)).toEqual([
+        "small-ins-4",
+        "small-ins-3",
+        "small-ins-2",
+      ]);
+
+      const overflowAll = await forkOverflowDelta.query((ctx) =>
+        ctx.db.query("rows").collect(),
+      );
+      expect(overflowAll).toHaveLength(1200 - 120);
+      const overflowTopRank = await forkOverflowDelta.query((ctx) =>
+        ctx.db.query("rows").withIndex("by_rank").order("desc").take(3),
+      );
+      expect(overflowTopRank.map((r) => r.rank)).toEqual([
+        60_358,
+        60_355,
+        60_352,
+      ]);
+
+      const nestedCatA = await forkNested.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .order("desc")
+          .take(2),
+      );
+      expect(nestedCatA.map((r) => r.label)).toEqual([
+        "nested-only",
+        "small-patch-4",
+      ]);
+
+      forkNested.restore(baseSnap);
+      const restoredBaseCatA = await forkNested.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .take(3),
+      );
+      expect(restoredBaseCatA.map((r) => r.label)).toEqual([
+        "base-0",
+        "base-4",
+        "base-8",
+      ]);
+
+      forkNested.restore(smallSnap);
+      const restoredSmallCatA = await forkNested.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .collect(),
+      );
+      expect(restoredSmallCatA).toHaveLength(300);
+
+      const rootCatA = await t.query((ctx) =>
+        ctx.db
+          .query("rows")
+          .withIndex("by_cat_rank", (q) => q.eq("cat", "a"))
+          .collect(),
+      );
+      expect(rootCatA).toHaveLength(300);
+      expect(rootCatA[0]!.label).toBe("base-0");
+      expect(rootCatA[299]!.label).toBe("base-1196");
+    } finally {
+      forkNested?.dispose();
+      forkOverflowDelta?.dispose();
+      forkSmallDelta?.dispose();
+      forkUntouched!?.dispose();
+      t.dispose();
+    }
+  });
 });

@@ -233,6 +233,17 @@ export interface SchedulerSnapshot {
   readonly canceledJobIds: ReadonlySet<DocumentId> | null;
 }
 
+const EMPTY_HEAP_SNAPSHOT: PersistentMinHeapSnapshot<ScheduledJobEntry> =
+  Object.freeze({ root: null, size: 0 });
+const EMPTY_SCHEDULER_SNAPSHOT: SchedulerSnapshot = Object.freeze({
+  heap: EMPTY_HEAP_SNAPSHOT,
+  nextSeq: 0,
+  launchedSeqs: null,
+  canceledJobIds: null,
+});
+const EMPTY_JOBS: readonly ScheduledJobEntry[] = Object.freeze([]);
+const EMPTY_CANCELS: readonly DocumentId[] = Object.freeze([]);
+
 interface ArmedJobTimer {
   handle: ReturnType<typeof setTimeout>;
   setTimeoutFn: typeof globalThis.setTimeout;
@@ -242,36 +253,34 @@ interface ArmedJobTimer {
 }
 
 export type JobExecutor = (
+  convexGlobal: ConvexGlobal,
   job: ScheduledJobEntry,
   isGlobalFailureCounted: () => boolean,
 ) => Promise<void>;
 
 export class Scheduler {
-  private _pendingJobs = new PersistentMinHeap<ScheduledJobEntry>(
-    compareJobEntries,
-  );
-  private _stagedLayers: ScheduledJobEntry[][] = [];
-  private _stagedCancels: DocumentId[][] = [];
+  private _pendingJobs: PersistentMinHeap<ScheduledJobEntry> | null = null;
+  private _stagedLayers: Array<ScheduledJobEntry[] | undefined> | null = null;
+  private _stagedCancels: Array<DocumentId[] | undefined> | null = null;
+  private _txDepth = 0;
   private _nextSeq = 0;
-  private _inFlight = new Set<Promise<void>>();
-  private _dueTracked = new Map<ScheduledJobEntry, GlobalTrackedJob>();
-  private _launchedSeqs = new Set<number>();
-  private _canceledJobIds = new Set<DocumentId>();
-  private _jobTimers = new Map<DocumentId, ArmedJobTimer>();
-  private _disposeListeners = new Set<() => void>();
+  private _inFlight: Set<Promise<void>> | null = null;
+  private _dueTracked: Map<ScheduledJobEntry, GlobalTrackedJob> | null = null;
+  private _launchedSeqs: Set<number> | null = null;
+  private _canceledJobIds: Set<DocumentId> | null = null;
+  private _jobTimers: Map<DocumentId, ArmedJobTimer> | null = null;
+  private _disposeListeners: Set<() => void> | null = null;
   private _draining = false;
   private _advancing = false;
   private _autoArmScheduler: boolean;
-  private _executor: JobExecutor | null = null;
+  private _executor: JobExecutor | null;
 
   constructor(
     private readonly _convexGlobal: ConvexGlobal,
     autoArmScheduler = true,
+    executor: JobExecutor | null = null,
   ) {
     this._autoArmScheduler = autoArmScheduler;
-  }
-
-  setExecutor(executor: JobExecutor): void {
     this._executor = executor;
   }
 
@@ -280,21 +289,26 @@ export class Scheduler {
   }
 
   get isArmed(): boolean {
-    return this._jobTimers.size > 0;
+    return this._jobTimers !== null && this._jobTimers.size > 0;
   }
 
   ensureDueJobsArmed(setTimeoutFn: typeof globalThis.setTimeout): void {
-    if (this._convexGlobal._disposed || this._draining) {
+    if (
+      this._convexGlobal._disposed ||
+      this._draining ||
+      this._dueTracked === null ||
+      this._dueTracked.size === 0
+    ) {
       return;
     }
     for (const job of this._dueTracked.keys()) {
       if (
-        this._launchedSeqs.has(job.seq) ||
-        this._canceledJobIds.has(job.jobId)
+        (this._launchedSeqs !== null && this._launchedSeqs.has(job.seq)) ||
+        (this._canceledJobIds !== null && this._canceledJobIds.has(job.jobId))
       ) {
         continue;
       }
-      const existing = this._jobTimers.get(job.jobId);
+      const existing = this._jobTimers?.get(job.jobId);
       if (existing === undefined || existing.setTimeoutFn !== setTimeoutFn) {
         this._armJobTimer(job, 0);
       }
@@ -302,19 +316,25 @@ export class Scheduler {
   }
 
   private _pruneTopPending(): void {
+    const heap = this._pendingJobs;
+    if (heap === null) {
+      return;
+    }
+    const launched = this._launchedSeqs;
+    const canceled = this._canceledJobIds;
     while (true) {
-      const top = this._pendingJobs.peek();
+      const top = heap.peek();
       if (top === null) {
         return;
       }
-      if (this._launchedSeqs.has(top.seq)) {
-        this._pendingJobs.pop();
-        this._launchedSeqs.delete(top.seq);
+      if (launched !== null && launched.has(top.seq)) {
+        heap.pop();
+        launched.delete(top.seq);
         continue;
       }
-      if (this._canceledJobIds.has(top.jobId)) {
-        this._pendingJobs.pop();
-        this._canceledJobIds.delete(top.jobId);
+      if (canceled !== null && canceled.has(top.jobId)) {
+        heap.pop();
+        canceled.delete(top.jobId);
         continue;
       }
       return;
@@ -325,11 +345,13 @@ export class Scheduler {
     this._pruneTopPending();
     if (
       this._convexGlobal._disposed ||
-      (this._jobTimers.size === 0 &&
-        this._pendingJobs.size === 0 &&
-        this._dueTracked.size === 0)
+      ((this._jobTimers === null || this._jobTimers.size === 0) &&
+        (this._pendingJobs === null || this._pendingJobs.size === 0) &&
+        (this._dueTracked === null || this._dueTracked.size === 0))
     ) {
-      activeSchedulers.delete(this);
+      if (activeSchedulers.size > 0) {
+        activeSchedulers.delete(this);
+      }
     } else {
       activeSchedulers.add(this);
     }
@@ -337,7 +359,7 @@ export class Scheduler {
 
   private _peekNextPending(): ScheduledJobEntry | null {
     this._pruneTopPending();
-    return this._pendingJobs.peek();
+    return this._pendingJobs !== null ? this._pendingJobs.peek() : null;
   }
 
   private _ceilLastCommitMs(): number {
@@ -359,19 +381,17 @@ export class Scheduler {
   }
 
   anyFunctionsRunning(): boolean {
-    return this._inFlight.size > 0;
+    return this._inFlight !== null && this._inFlight.size > 0;
   }
 
   startTransaction(): void {
-    this._stagedLayers.push([]);
-    this._stagedCancels.push([]);
+    this._txDepth += 1;
   }
 
   stageJob(
     entry: Omit<ScheduledJobEntry, "seq" | "scheduledUnderRealTimers">,
   ): void {
-    const top = this._stagedLayers[this._stagedLayers.length - 1];
-    if (top === undefined) {
+    if (this._txDepth === 0) {
       throw new Error("Scheduled job staged outside of an active transaction");
     }
     if (
@@ -382,14 +402,29 @@ export class Scheduler {
         `Scheduled function timestamp must be a finite number, got ${String(entry.scheduledTime)}`,
       );
     }
-    const frameEpoch = getCurrentFrame()?.scheduledJobEpoch;
+    const frame = getCurrentFrame();
+    const frameEpoch =
+      frame !== undefined && frame.convexGlobal === this._convexGlobal
+        ? frame.scheduledJobEpoch
+        : undefined;
     if (frameEpoch !== undefined && frameEpoch !== globalScheduleEpoch) {
       return;
     }
     const scheduledUnderRealTimers =
       frameworkGetSetTimeout() === originalGlobalSetTimeout;
     this._nextSeq += 1;
-    top.push({
+    const depthIdx = this._txDepth - 1;
+    let layers = this._stagedLayers;
+    if (layers === null) {
+      layers = [];
+      this._stagedLayers = layers;
+    }
+    let bucket = layers[depthIdx];
+    if (bucket === undefined) {
+      bucket = [];
+      layers[depthIdx] = bucket;
+    }
+    bucket.push({
       ...entry,
       seq: this._nextSeq,
       scheduledUnderRealTimers,
@@ -397,57 +432,109 @@ export class Scheduler {
   }
 
   stageCancel(jobId: DocumentId): void {
-    const top = this._stagedCancels[this._stagedCancels.length - 1];
-    if (top === undefined) {
+    if (this._txDepth === 0) {
       return;
     }
-    top.push(jobId);
+    const depthIdx = this._txDepth - 1;
+    let cancels = this._stagedCancels;
+    if (cancels === null) {
+      cancels = [];
+      this._stagedCancels = cancels;
+    }
+    let bucket = cancels[depthIdx];
+    if (bucket === undefined) {
+      bucket = [];
+      cancels[depthIdx] = bucket;
+    }
+    bucket.push(jobId);
   }
 
   commit(isNested: boolean): void {
-    const top = this._stagedLayers.pop();
-    const cancels = this._stagedCancels.pop();
-    if (top === undefined || cancels === undefined) {
+    if (this._txDepth === 0) {
       throw new Error("Scheduler transaction already committed or rolled back");
     }
-    if (top.length === 0 && cancels.length === 0) {
+    const depthIdx = this._txDepth - 1;
+    this._txDepth = depthIdx;
+    const layers = this._stagedLayers;
+    const top = layers !== null ? layers[depthIdx] : undefined;
+    if (top !== undefined) {
+      layers![depthIdx] = undefined;
+    }
+    const cLayers = this._stagedCancels;
+    const cancels = cLayers !== null ? cLayers[depthIdx] : undefined;
+    if (cancels !== undefined) {
+      cLayers![depthIdx] = undefined;
+    }
+    if (
+      (top === undefined || top.length === 0) &&
+      (cancels === undefined || cancels.length === 0)
+    ) {
       return;
     }
     if (isNested) {
-      const parent = this._stagedLayers[this._stagedLayers.length - 1];
-      const parentCancels = this._stagedCancels[this._stagedCancels.length - 1];
-      if (parent === undefined || parentCancels === undefined) {
+      if (this._txDepth === 0) {
         throw new Error("Missing parent scheduler transaction layer");
       }
-      for (let i = 0; i < top.length; i++) {
-        parent.push(top[i]!);
+      const parentIdx = this._txDepth - 1;
+      if (top !== undefined && top.length > 0) {
+        const parent = layers![parentIdx];
+        if (parent === undefined) {
+          layers![parentIdx] = top;
+        } else {
+          for (let i = 0; i < top.length; i++) {
+            parent.push(top[i]!);
+          }
+        }
       }
-      for (let i = 0; i < cancels.length; i++) {
-        parentCancels.push(cancels[i]!);
+      if (cancels !== undefined && cancels.length > 0) {
+        const parentCancels = cLayers![parentIdx];
+        if (parentCancels === undefined) {
+          cLayers![parentIdx] = cancels;
+        } else {
+          for (let i = 0; i < cancels.length; i++) {
+            parentCancels.push(cancels[i]!);
+          }
+        }
       }
       return;
     }
-    this._commitJobsAndCancels(top, cancels);
+    this._commitJobsAndCancels(top ?? EMPTY_JOBS, cancels ?? EMPTY_CANCELS);
   }
 
   rollback(): void {
-    if (this._stagedLayers.length === 0 || this._stagedCancels.length === 0) {
+    if (this._txDepth === 0) {
       throw new Error("Scheduler transaction already committed or rolled back");
     }
-    this._stagedLayers.pop();
-    this._stagedCancels.pop();
+    const depthIdx = this._txDepth - 1;
+    this._txDepth = depthIdx;
+    if (this._stagedLayers !== null) {
+      this._stagedLayers[depthIdx] = undefined;
+    }
+    if (this._stagedCancels !== null) {
+      this._stagedCancels[depthIdx] = undefined;
+    }
   }
 
   extractAndRollbackTopLayer(): {
     jobs: ScheduledJobEntry[];
     cancels: DocumentId[];
   } {
-    const top = this._stagedLayers.pop();
-    const cancels = this._stagedCancels.pop();
-    if (top === undefined || cancels === undefined) {
+    if (this._txDepth === 0) {
       throw new Error("Scheduler transaction already committed or rolled back");
     }
-    return { jobs: top, cancels };
+    const depthIdx = this._txDepth - 1;
+    this._txDepth = depthIdx;
+    const layers = this._stagedLayers;
+    const top = layers !== null ? layers[depthIdx] : undefined;
+    if (top !== undefined) {
+      layers![depthIdx] = undefined;
+    }
+    const cLayers = this._stagedCancels;
+    const cancels = cLayers !== null ? cLayers[depthIdx] : undefined;
+    if (cancels !== undefined) {
+      cLayers![depthIdx] = undefined;
+    }
+    return { jobs: top ?? [], cancels: cancels ?? [] };
   }
 
   commitExternalJobs(
@@ -459,7 +546,11 @@ export class Scheduler {
   }
 
   private _trackDueJob(job: ScheduledJobEntry): void {
-    if (this._dueTracked.has(job)) {
+    let dueTracked = this._dueTracked;
+    if (dueTracked === null) {
+      dueTracked = new Map();
+      this._dueTracked = dueTracked;
+    } else if (dueTracked.has(job)) {
       return;
     }
     const tracked: GlobalTrackedJob = {
@@ -468,27 +559,34 @@ export class Scheduler {
       counted: true,
       abandoned: false,
     };
-    this._dueTracked.set(job, tracked);
+    dueTracked.set(job, tracked);
     dueJobs.add(tracked);
     activeSchedulers.add(this);
   }
 
   private _untrackDueJobById(jobId: DocumentId): void {
-    for (const [job, tracked] of this._dueTracked) {
+    const dueTracked = this._dueTracked;
+    if (dueTracked === null || dueTracked.size === 0) {
+      return;
+    }
+    for (const [job, tracked] of dueTracked) {
       if (job.jobId === jobId) {
         tracked.abandoned = true;
         dueJobs.delete(tracked);
-        this._dueTracked.delete(job);
+        dueTracked.delete(job);
       }
     }
   }
 
   cancelJob(jobId: DocumentId): void {
+    if (this._canceledJobIds === null) {
+      this._canceledJobIds = new Set();
+    }
     this._canceledJobIds.add(jobId);
     this._untrackDueJobById(jobId);
-    const armed = this._jobTimers.get(jobId);
+    const armed = this._jobTimers?.get(jobId);
     if (armed !== undefined) {
-      this._jobTimers.delete(jobId);
+      this._jobTimers!.delete(jobId);
       const clearFn = armed.clearTimeoutFn;
       const handle = armed.handle;
       convexFrameStorage.exit(() => {
@@ -502,7 +600,11 @@ export class Scheduler {
     jobs: readonly ScheduledJobEntry[],
     cancels: readonly DocumentId[],
   ): void {
-    const frameEpoch = getCurrentFrame()?.scheduledJobEpoch;
+    const frame = getCurrentFrame();
+    const frameEpoch =
+      frame !== undefined && frame.convexGlobal === this._convexGlobal
+        ? frame.scheduledJobEpoch
+        : undefined;
     if (frameEpoch !== undefined && frameEpoch !== globalScheduleEpoch) {
       return;
     }
@@ -514,10 +616,21 @@ export class Scheduler {
       }
     }
 
+    if (jobs.length === 0) {
+      this._syncActiveRegistration();
+      return;
+    }
+
     const realClock = onRealClock();
     const commitWallNow = virtualNow(this._convexGlobal);
     const trackDue =
       realClock && !this._draining && !this._convexGlobal._disposed;
+
+    let heap = this._pendingJobs;
+    if (heap === null) {
+      heap = new PersistentMinHeap<ScheduledJobEntry>(compareJobEntries);
+      this._pendingJobs = heap;
+    }
 
     for (let i = 0; i < jobs.length; i++) {
       const job = jobs[i]!;
@@ -530,7 +643,7 @@ export class Scheduler {
       ) {
         this._trackDueJob(job);
       }
-      this._pendingJobs.push(job);
+      heap.push(job);
       if (!this._draining && !this._convexGlobal._disposed) {
         const initialDelay =
           job.immediate === true
@@ -543,19 +656,27 @@ export class Scheduler {
   }
 
   private _purgeOwnDueJobs(): void {
-    for (const job of this._dueTracked.values()) {
+    const dueTracked = this._dueTracked;
+    if (dueTracked === null || dueTracked.size === 0) {
+      return;
+    }
+    for (const job of dueTracked.values()) {
       job.abandoned = true;
       dueJobs.delete(job);
     }
-    this._dueTracked.clear();
+    dueTracked.clear();
   }
 
   private _clearArmedJobTimer(jobId: DocumentId): void {
-    const armed = this._jobTimers.get(jobId);
+    const timers = this._jobTimers;
+    if (timers === null) {
+      return;
+    }
+    const armed = timers.get(jobId);
     if (armed === undefined) {
       return;
     }
-    this._jobTimers.delete(jobId);
+    timers.delete(jobId);
     const clearFn = armed.clearTimeoutFn;
     const handle = armed.handle;
     convexFrameStorage.exit(() => {
@@ -564,9 +685,10 @@ export class Scheduler {
   }
 
   disarmAllTimers(): void {
-    if (this._jobTimers.size > 0) {
-      const timers = Array.from(this._jobTimers.values());
-      this._jobTimers.clear();
+    const jobTimers = this._jobTimers;
+    if (jobTimers !== null && jobTimers.size > 0) {
+      const timers = Array.from(jobTimers.values());
+      jobTimers.clear();
       convexFrameStorage.exit(() => {
         for (let i = 0; i < timers.length; i++) {
           const t = timers[i]!;
@@ -582,8 +704,8 @@ export class Scheduler {
     if (
       this._convexGlobal._disposed ||
       this._draining ||
-      this._launchedSeqs.has(job.seq) ||
-      this._canceledJobIds.has(job.jobId)
+      (this._launchedSeqs !== null && this._launchedSeqs.has(job.seq)) ||
+      (this._canceledJobIds !== null && this._canceledJobIds.has(job.jobId))
     ) {
       return;
     }
@@ -605,7 +727,7 @@ export class Scheduler {
     entry.handle = convexFrameStorage.exit(() =>
       setTimeoutFn(() => {
         if (
-          this._jobTimers.get(job.jobId) !== entry ||
+          this._jobTimers?.get(job.jobId) !== entry ||
           capturedGlobal._disposed ||
           this._draining
         ) {
@@ -613,8 +735,9 @@ export class Scheduler {
         }
         this._jobTimers.delete(job.jobId);
         if (
-          this._launchedSeqs.has(job.seq) ||
-          this._canceledJobIds.has(job.jobId)
+          (this._launchedSeqs !== null && this._launchedSeqs.has(job.seq)) ||
+          (this._canceledJobIds !== null &&
+            this._canceledJobIds.has(job.jobId))
         ) {
           this._syncActiveRegistration();
           return;
@@ -628,6 +751,9 @@ export class Scheduler {
       }, chunk),
     );
 
+    if (this._jobTimers === null) {
+      this._jobTimers = new Map();
+    }
     this._jobTimers.set(job.jobId, entry);
     activeSchedulers.add(this);
   }
@@ -636,6 +762,7 @@ export class Scheduler {
     if (
       this._convexGlobal._disposed ||
       this._draining ||
+      this._pendingJobs === null ||
       this._pendingJobs.size === 0
     ) {
       return;
@@ -646,9 +773,10 @@ export class Scheduler {
     for (let i = 0; i < jobs.length; i++) {
       const job = jobs[i]!;
       if (
-        this._launchedSeqs.has(job.seq) ||
-        this._canceledJobIds.has(job.jobId) ||
-        this._jobTimers.has(job.jobId)
+        (this._launchedSeqs !== null && this._launchedSeqs.has(job.seq)) ||
+        (this._canceledJobIds !== null &&
+          this._canceledJobIds.has(job.jobId)) ||
+        (this._jobTimers !== null && this._jobTimers.has(job.jobId))
       ) {
         continue;
       }
@@ -674,11 +802,14 @@ export class Scheduler {
     if (this._executor === null) {
       throw new Error("Scheduler executor not initialized");
     }
+    if (this._launchedSeqs === null) {
+      this._launchedSeqs = new Set();
+    }
     this._launchedSeqs.add(job.seq);
     this._clearArmedJobTimer(job.jobId);
-    let tracked = this._dueTracked.get(job);
+    let tracked = this._dueTracked?.get(job);
     if (tracked !== undefined) {
-      this._dueTracked.delete(job);
+      this._dueTracked!.delete(job);
       dueJobs.delete(tracked);
     } else {
       const counted = explicitlyDriven || !job.scheduledUnderRealTimers;
@@ -693,17 +824,22 @@ export class Scheduler {
     const isGlobalFailureCounted = () =>
       capturedTracked.counted && !capturedTracked.abandoned;
 
+    if (this._inFlight === null) {
+      this._inFlight = new Set();
+    }
+    const inFlight = this._inFlight;
     const executor = this._executor;
+    const convexGlobal = this._convexGlobal;
     let promise!: Promise<void>;
     promise = (async () => {
       try {
-        await executor(job, isGlobalFailureCounted);
+        await executor(convexGlobal, job, isGlobalFailureCounted);
       } finally {
-        this._inFlight.delete(promise);
+        inFlight.delete(promise);
         runningJobs.delete(capturedTracked);
       }
     })();
-    this._inFlight.add(promise);
+    inFlight.add(promise);
     if (capturedTracked.counted && !capturedTracked.abandoned) {
       runningJobs.set(capturedTracked, promise);
     }
@@ -711,7 +847,7 @@ export class Scheduler {
   }
 
   async finishInProgressScheduledFunctions(): Promise<void> {
-    while (this._inFlight.size > 0) {
+    while (this._inFlight !== null && this._inFlight.size > 0) {
       await Promise.all(Array.from(this._inFlight));
     }
   }
@@ -756,7 +892,11 @@ export class Scheduler {
       }
 
       if (!this.anyFunctionsRunning()) {
-        if (this._jobTimers.size === 0 || idleTurns >= maxIdleTurns) {
+        if (
+          this._jobTimers === null ||
+          this._jobTimers.size === 0 ||
+          idleTurns >= maxIdleTurns
+        ) {
           return;
         }
         const advancedMs = virtualNow(this._convexGlobal) - nowBeforeAdvance;
@@ -769,9 +909,13 @@ export class Scheduler {
             realClearTimeout(timer);
             resolve();
           };
-          this._disposeListeners.add(onDispose);
+          if (this._disposeListeners === null) {
+            this._disposeListeners = new Set();
+          }
+          const listeners = this._disposeListeners;
+          listeners.add(onDispose);
           timer = realSetTimeout(() => {
-            this._disposeListeners.delete(onDispose);
+            listeners.delete(onDispose);
             resolve();
           }, 0);
         });
@@ -792,6 +936,9 @@ export class Scheduler {
             realClearTimeout(timer);
             resolve();
           };
+          if (this._disposeListeners === null) {
+            this._disposeListeners = new Set();
+          }
           this._disposeListeners.add(onDispose);
           const pump = () => {
             if (this._convexGlobal._disposed) {
@@ -815,7 +962,7 @@ export class Scheduler {
       } finally {
         realClearTimeout(timer);
         if (onDispose !== undefined) {
-          this._disposeListeners.delete(onDispose);
+          this._disposeListeners?.delete(onDispose);
         }
       }
 
@@ -854,13 +1001,13 @@ export class Scheduler {
       );
     }
 
-    const wasArmed = this._jobTimers.size > 0;
+    const wasArmed = this.isArmed;
     this._advancing = true;
     this._draining = true;
     this.disarmAllTimers();
 
     try {
-      if (this._inFlight.size > 0) {
+      if (this.anyFunctionsRunning()) {
         await this.finishInProgressScheduledFunctions();
       }
       let steps = 0;
@@ -884,12 +1031,16 @@ export class Scheduler {
             this._convexGlobal._clockOffsetMs +=
               Math.trunc(next.scheduledTime) - now;
           }
-          const job = this._pendingJobs.pop()!;
+          const job = this._pendingJobs!.pop()!;
           steps += 1;
           await this._launchJob(job, true);
           continue;
         }
-        if (targetTime === null && this._dueTracked.size > 0) {
+        if (
+          targetTime === null &&
+          this._dueTracked !== null &&
+          this._dueTracked.size > 0
+        ) {
           const dueJob = this._dueTracked.keys().next().value;
           if (dueJob !== undefined) {
             if (steps >= maxSteps) {
@@ -918,6 +1069,7 @@ export class Scheduler {
       this._syncActiveRegistration();
       if (
         !this._convexGlobal._disposed &&
+        this._pendingJobs !== null &&
         this._pendingJobs.size > 0 &&
         (wasArmed || this._autoArmScheduler)
       ) {
@@ -957,13 +1109,20 @@ export class Scheduler {
   }
 
   snapshot(): SchedulerSnapshot {
+    const hasPending =
+      this._pendingJobs !== null && this._pendingJobs.size > 0;
+    const hasLaunched =
+      this._launchedSeqs !== null && this._launchedSeqs.size > 0;
+    const hasCanceled =
+      this._canceledJobIds !== null && this._canceledJobIds.size > 0;
+    if (this._nextSeq === 0 && !hasPending && !hasLaunched && !hasCanceled) {
+      return EMPTY_SCHEDULER_SNAPSHOT;
+    }
     return {
-      heap: this._pendingJobs.snapshot(),
+      heap: hasPending ? this._pendingJobs!.snapshot() : EMPTY_HEAP_SNAPSHOT,
       nextSeq: this._nextSeq,
-      launchedSeqs:
-        this._launchedSeqs.size > 0 ? new Set(this._launchedSeqs) : null,
-      canceledJobIds:
-        this._canceledJobIds.size > 0 ? new Set(this._canceledJobIds) : null,
+      launchedSeqs: hasLaunched ? new Set(this._launchedSeqs!) : null,
+      canceledJobIds: hasCanceled ? new Set(this._canceledJobIds!) : null,
     };
   }
 
@@ -971,15 +1130,29 @@ export class Scheduler {
     this._purgeOwnDueJobs();
     this.disarmAllTimers();
     this._launchedSeqs =
-      snap.launchedSeqs !== null ? new Set(snap.launchedSeqs) : new Set();
+      snap.launchedSeqs !== null && snap.launchedSeqs.size > 0
+        ? new Set(snap.launchedSeqs)
+        : null;
     this._canceledJobIds =
-      snap.canceledJobIds !== null ? new Set(snap.canceledJobIds) : new Set();
-    this._pendingJobs.restore(snap.heap);
+      snap.canceledJobIds !== null && snap.canceledJobIds.size > 0
+        ? new Set(snap.canceledJobIds)
+        : null;
+    if (snap.heap.size > 0) {
+      if (this._pendingJobs === null) {
+        this._pendingJobs = new PersistentMinHeap<ScheduledJobEntry>(
+          compareJobEntries,
+        );
+      }
+      this._pendingJobs.restore(snap.heap);
+    } else if (this._pendingJobs !== null) {
+      this._pendingJobs.clear();
+    }
     this._nextSeq = snap.nextSeq;
     this._syncActiveRegistration();
     if (
       armIfPending &&
       !this._convexGlobal._disposed &&
+      this._pendingJobs !== null &&
       this._pendingJobs.size > 0
     ) {
       if (onRealClock() && !this._draining) {
@@ -988,8 +1161,9 @@ export class Scheduler {
         for (let i = 0; i < jobs.length; i++) {
           const job = jobs[i]!;
           if (
-            this._launchedSeqs.has(job.seq) ||
-            this._canceledJobIds.has(job.jobId)
+            (this._launchedSeqs !== null && this._launchedSeqs.has(job.seq)) ||
+            (this._canceledJobIds !== null &&
+              this._canceledJobIds.has(job.jobId))
           ) {
             continue;
           }
@@ -1053,29 +1227,35 @@ export class Scheduler {
 
   abandonAll(): void {
     this._purgeOwnDueJobs();
-    this._launchedSeqs.clear();
-    this._canceledJobIds.clear();
-    this._pendingJobs.clear();
+    this._launchedSeqs?.clear();
+    this._canceledJobIds?.clear();
+    this._pendingJobs?.clear();
     this.disarmAllTimers();
   }
 
   dispose(): void {
     this._purgeOwnDueJobs();
-    for (const job of runningJobs.keys()) {
-      if (job.scheduler === this) {
-        job.abandoned = true;
-        runningJobs.delete(job);
+    if (runningJobs.size > 0) {
+      for (const job of runningJobs.keys()) {
+        if (job.scheduler === this) {
+          job.abandoned = true;
+          runningJobs.delete(job);
+        }
       }
     }
-    this._launchedSeqs.clear();
-    this._canceledJobIds.clear();
-    this._pendingJobs.clear();
+    this._launchedSeqs?.clear();
+    this._canceledJobIds?.clear();
+    this._pendingJobs?.clear();
     this.disarmAllTimers();
-    activeSchedulers.delete(this);
-    const listeners = Array.from(this._disposeListeners);
-    this._disposeListeners.clear();
-    for (let i = 0; i < listeners.length; i++) {
-      listeners[i]!();
+    if (activeSchedulers.size > 0) {
+      activeSchedulers.delete(this);
+    }
+    if (this._disposeListeners !== null && this._disposeListeners.size > 0) {
+      const listeners = Array.from(this._disposeListeners);
+      this._disposeListeners.clear();
+      for (let i = 0; i < listeners.length; i++) {
+        listeners[i]!();
+      }
     }
   }
 }

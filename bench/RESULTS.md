@@ -10,13 +10,13 @@ Head-to-head reproducible benchmark of built `convex-sim` (`dist/index.js`) agai
 | **RAM** | 16 GB |
 | **OS / Arch** | `darwin-arm64` (kernel `27.2.0`) |
 | **Node.js** | `v24.18.0` |
-| **`convex-sim`** | `1.52.0` (built `dist/index.js`) |
+| **`convex-sim`** | `1.52.2` (built `dist/index.js`) |
 | **`convex-test`** | `0.0.76` |
 | **`convex`** | `1.52.0` |
 | **`@convex-dev/workflow`** | `0.4.10` (`@convex-dev/workpool@0.4.14`) |
 | **`@edge-runtime/vm`** | `5.0.0` |
 | **Iterations** | 1 warmup + 5 timed runs per workload (Node.js: isolated subprocess per engine; `@edge-runtime/vm`: in-process `EdgeVM` per engine) |
-| **Recorded** | `2026-12-26T02:06:34.383Z` |
+| **Recorded** | `2026-12-26T11:49:18.723Z` |
 
 ## Node.js Results (B1-B5)
 
@@ -24,25 +24,25 @@ All timings are **end-to-end wall-clock milliseconds** (including seeding + exec
 
 | Workload | Stock `convex-test@0.0.76` med (min / max) | `convex-sim` drop-in med (min / max) | Speedup (drop-in) | `convex-sim` + `snapshot()/fork()` med (min / max) | Speedup (+ snapshot) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **B1** Org Directory Pagination (3k members, 300 teams, 3k records) | 2547.9 ms (2456.9 / 2911.4) | 33.7 ms (31.5 / 36.5) | **75.54×** | - | - |
-| **B2** Batched Org Offboarding Drain (3k rows, batches of 50) | 704.4 ms (689.3 / 727.6) | 32.0 ms (31.4 / 34.3) | **22.00×** | - | - |
-| **B3** 500-Test Multi-Component Suite (10 tables + `@convex-dev/workflow`, 4 DBs) | 8471.7 ms (5928.7 / 11822.4) | 656.4 ms (622.0 / 979.8) | **12.91×** | 96.0 ms (91.0 / 101.9) | **88.21×** |
-| **B4** Small-Table CRUD & 8-Variant Union Validation (50 rows, 500 ops) | 188.7 ms (182.2 / 303.3) | 50.2 ms (37.5 / 57.5) | **3.76×** | - | - |
-| **B5** 10k Compound Range Queries & Reverse Cursor Seek (5 orgs) | 4153.4 ms (4116.2 / 4881.6) | 187.4 ms (126.3 / 214.6) | **22.17×** | - | - |
+| **B1** Org Directory Pagination (3k members, 300 teams, 3k records) | 4917.7 ms (4653.9 / 7304.3) | 38.3 ms (27.0 / 41.6) | **128.56×** | - | - |
+| **B2** Batched Org Offboarding Drain (3k rows, batches of 50) | 1035.7 ms (798.0 / 1230.4) | 48.9 ms (42.8 / 54.8) | **21.18×** | - | - |
+| **B3** 500-Test Multi-Component Suite (10 tables + `@convex-dev/workflow`, 4 DBs) | 17669.2 ms (11867.5 / 28031.8) | 400.4 ms (385.4 / 597.3) | **44.13×** | 82.7 ms (69.8 / 104.6) | **213.63×** |
+| **B4** Small-Table CRUD & 8-Variant Union Validation (50 rows, 500 ops) | 201.3 ms (186.6 / 634.8) | 21.9 ms (20.9 / 28.1) | **9.19×** | - | - |
+| **B5** 10k Compound Range Queries & Reverse Cursor Seek (5 orgs) | 2688.7 ms (2209.1 / 4125.7) | 44.5 ms (41.8 / 54.0) | **60.39×** | - | - |
 
 ### Node.js Phase Breakdown (Seed vs Active Operations, Median)
 
 | Workload | Phase | Stock `convex-test` | `convex-sim` | Phase Speedup |
 | --- | --- | ---: | ---: | ---: |
-| **B1** | Seed (3k members + 300 teams + 3k records) | 141.3 ms | 21.4 ms | **6.59×** |
-| **B1** | Queries (60× paginate + 20× desc take + 50× first) | 2407.5 ms | 12.1 ms | **198.23×** |
-| **B2** | Seed (3k org records) | 53.2 ms | 11.9 ms | **4.48×** |
-| **B2** | Scheduled Drain (60 batches × 50 deletes) | 650.9 ms | 20.5 ms | **31.78×** |
-| **B3** | Seed / Fixture Setup (drop-in vs snapshot) | 7604.7 ms | 531.4 ms / 2.1 ms | **14.31×** / **3652.58×** |
-| **B3** | 500 Isolated Test Bodies (drop-in vs snapshot) | 866.8 ms | 124.3 ms / 94.0 ms | **6.97×** / **9.22×** |
-| **B4** | 500 Mixed Validated CRUD Ops (8-variant `v.union`) | 184.4 ms | 47.4 ms | **3.89×** |
-| **B5** | Seed (10k audit events across 5 orgs) | 365.1 ms | 64.3 ms | **5.68×** |
-| **B5** | Queries (100 ranges + 50 desc takes + 20 desc pages) | 3774.7 ms | 83.7 ms | **45.12×** |
+| **B1** | Seed (3k members + 300 teams + 3k records) | 184.7 ms | 19.0 ms | **9.71×** |
+| **B1** | Queries (60× paginate + 20× desc take + 50× first) | 4563.0 ms | 17.7 ms | **257.14×** |
+| **B2** | Seed (3k org records) | 71.5 ms | 13.5 ms | **5.30×** |
+| **B2** | Scheduled Drain (60 batches × 50 deletes) | 931.6 ms | 34.8 ms | **26.74×** |
+| **B3** | Seed / Fixture Setup (drop-in vs snapshot) | 15168.8 ms | 296.9 ms / 2.1 ms | **51.09×** / **7212.78×** |
+| **B3** | 500 Isolated Test Bodies (drop-in vs snapshot) | 1655.4 ms | 102.8 ms / 80.2 ms | **16.10×** / **20.63×** |
+| **B4** | 500 Mixed Validated CRUD Ops (8-variant `v.union`) | 197.3 ms | 21.4 ms | **9.23×** |
+| **B5** | Seed (10k audit events across 5 orgs) | 222.9 ms | 25.6 ms | **8.70×** |
+| **B5** | Queries (100 ranges + 50 desc takes + 20 desc pages) | 2482.4 ms | 18.5 ms | **134.26×** |
 
 ### Isolated Memory Footprint (Node.js: Post-GC `ΔRSS` / Peak RSS & Retained V8 `heapUsed`)
 
@@ -52,12 +52,12 @@ Retained V8 `heapUsed` is near parity between both engines (within ~1-2 MB, beca
 
 | Workload | Stock ΔRSS / Peak RSS | Stock Δheap (post-GC) | `convex-sim` ΔRSS / Peak RSS | `convex-sim` Δheap (post-GC) |
 | --- | ---: | ---: | ---: | ---: |
-| **B1** Org Directory (6.3k rows retained) | +69.5 MB / 134.2 MB | +7.2 MB (14.5 MB) | +24.7 MB / 89.6 MB | +6.5 MB (14.1 MB) |
-| **B2** Offboarding Drain (drained to 0 rows) | +31.0 MB / 95.9 MB | +5.0 MB (12.3 MB) | +23.0 MB / 88.0 MB | +3.5 MB (11.1 MB) |
-| **B3** 500-Test Multi-Component Suite (drop-in, 4 DBs) | +76.9 MB / 146.1 MB | +4.2 MB (11.8 MB) | +178.0 MB / 247.3 MB | +4.7 MB (12.6 MB) |
-| **B3** 500-Test Multi-Component Suite (`+ snapshot()/fork()`, 500 live forks retained) | +76.9 MB / 146.1 MB | +4.2 MB (11.8 MB) | +63.1 MB / 132.2 MB | +19.7 MB (27.7 MB) |
-| **B4** Small-Table Union CRUD (500 ops) | +25.0 MB / 89.6 MB | +3.4 MB (10.8 MB) | +25.4 MB / 90.0 MB | +3.5 MB (11.1 MB) |
-| **B5** 10k Compound Range Events (10k rows retained) | +95.7 MB / 162.2 MB | +7.9 MB (15.3 MB) | +36.0 MB / 100.8 MB | +9.2 MB (16.8 MB) |
+| **B1** Org Directory (6.3k rows retained) | +84.8 MB / 152.8 MB | +7.2 MB (14.5 MB) | +22.0 MB / 87.3 MB | +6.0 MB (13.8 MB) |
+| **B2** Offboarding Drain (drained to 0 rows) | +31.0 MB / 95.9 MB | +5.0 MB (12.3 MB) | +22.0 MB / 87.3 MB | +3.5 MB (11.3 MB) |
+| **B3** 500-Test Multi-Component Suite (drop-in, 4 DBs) | +71.7 MB / 140.7 MB | +4.2 MB (11.8 MB) | +29.4 MB / 99.2 MB | +4.7 MB (12.8 MB) |
+| **B3** 500-Test Multi-Component Suite (`+ snapshot()/fork()`, 500 live forks retained) | +71.7 MB / 140.7 MB | +4.2 MB (11.8 MB) | +33.9 MB / 103.5 MB | +9.4 MB (17.5 MB) |
+| **B4** Small-Table Union CRUD (500 ops) | +25.5 MB / 90.2 MB | +3.4 MB (10.8 MB) | +17.5 MB / 82.0 MB | +3.5 MB (11.3 MB) |
+| **B5** 10k Compound Range Events (10k rows retained) | +86.9 MB / 154.3 MB | +8.0 MB (15.3 MB) | +33.9 MB / 99.0 MB | +7.7 MB (15.5 MB) |
 
 ## In-Process `@edge-runtime/vm` Results (B1, B3, B4)
 
@@ -65,9 +65,9 @@ Executed in-process inside separate `EdgeVM` instances (`EdgeRuntime === "edge-r
 
 | Workload | Stock `convex-test@0.0.76` med (min / max) | `convex-sim` drop-in med (min / max) | Speedup (drop-in) | `convex-sim` + `snapshot()/fork()` med (min / max) | Speedup (+ snapshot) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **B1** Org Directory Pagination | 26950.0 ms (26606.1 / 27295.5) | 32.3 ms (29.1 / 35.0) | **835.36×** | - | - |
-| **B3** 500-Test Multi-Component Suite | 15099.9 ms (14927.6 / 15195.2) | 758.4 ms (744.2 / 762.0) | **19.91×** | 110.8 ms (107.8 / 114.6) | **136.26×** |
-| **B4** Small-Table Union CRUD | 624.1 ms (613.2 / 666.7) | 30.8 ms (29.0 / 34.2) | **20.27×** | - | - |
+| **B1** Org Directory Pagination | 34914.2 ms (28587.5 / 60115.2) | 29.6 ms (25.9 / 103.0) | **1179.00×** | - | - |
+| **B3** 500-Test Multi-Component Suite | 19846.0 ms (16730.2 / 47178.3) | 413.3 ms (377.9 / 550.6) | **48.01×** | 46.9 ms (46.7 / 49.0) | **423.40×** |
+| **B4** Small-Table Union CRUD | 627.0 ms (623.5 / 633.6) | 17.5 ms (16.8 / 18.0) | **35.87×** | - | - |
 
 ## Result Equivalence Verification
 

@@ -10,7 +10,6 @@ import {
   settleScheduledFunctions,
   unfinishedScheduledFunctions,
   type ScheduledFunctionFailureEvent,
-  type TestConvexSim,
 } from "../src/index.js";
 import { PersistentBTree } from "../src/engine/btree.js";
 
@@ -37,7 +36,7 @@ let slowActionRelease: (() => void) | null = null;
 let slowActionShouldFail = false;
 let slowActionScheduleFollowUp = false;
 
-const { api, internal, createTest: _createTest } = app.defineModules({
+const { api, internal, createTest } = app.defineModules({
   clock: {
     nowQuery: app.query({
       args: {},
@@ -408,9 +407,6 @@ const { api, internal, createTest: _createTest } = app.defineModules({
   },
 });
 
-const createTest = (options?: Parameters<typeof _createTest>[0]) =>
-  _createTest(options) as TestConvexSim<typeof schema>;
-
 afterEach(() => {
   vi.useRealTimers();
   reentrantRef = null;
@@ -738,6 +734,125 @@ describe("virtual clock, chronological stepping, and VirtualDate", () => {
 
       const ticks = await t.query(api.clock.listTicks, {});
       expect(ticks.map((r) => r.label)).toEqual(["five-seconds-later"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions drains near-expiry real-timer job under fake timers", async () => {
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 15,
+        label: "near-expiry-real",
+      });
+
+      vi.useFakeTimers();
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["near-expiry-real"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions yields real turns so fixed-step advancer observes microtask readiness", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 3_000,
+        label: "gated-step",
+      });
+
+      let ready = true;
+      let steps = 0;
+      await t.finishAllScheduledFunctions(() => {
+        if (!ready) {
+          return;
+        }
+        ready = false;
+        steps += 1;
+        vi.advanceTimersByTime(1_000);
+        void t.finishInProgressScheduledFunctions().then(() => {
+          ready = true;
+        });
+      });
+
+      expect(steps).toBeGreaterThanOrEqual(3);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["gated-step"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions resumes when advancer stalls initially then advances on a later turn", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 2_000,
+        label: "resumed-after-stall",
+      });
+
+      let calls = 0;
+      await t.finishAllScheduledFunctions(() => {
+        calls += 1;
+        if (calls >= 4) {
+          vi.advanceTimersByTime(2_000);
+        }
+      });
+
+      expect(calls).toBeGreaterThanOrEqual(4);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["resumed-after-stall"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions stops at the 21-call idle cap for stalled advancer on long delay", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 3_600_000,
+        label: "unreached-far-future",
+      });
+
+      let calls = 0;
+      await t.finishAllScheduledFunctions(() => {
+        calls += 1;
+      });
+
+      expect(calls).toBe(21);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks).toEqual([]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions exits cleanly without hanging or throwing when t is disposed during idle yield", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 60_000,
+        label: "disposed-mid-idle",
+      });
+
+      let calls = 0;
+      await t.finishAllScheduledFunctions(() => {
+        calls += 1;
+        if (calls === 2) {
+          t.dispose();
+        }
+      });
+
+      expect(calls).toBe(2);
     } finally {
       t.dispose();
     }
@@ -1374,6 +1489,184 @@ describe("intra-transaction overlay B+Tree and owner-tagged CoW B+Tree immutabil
       } finally {
         fork.dispose();
       }
+    } finally {
+      t.dispose();
+    }
+  });
+});
+
+describe("per-job timer scheduler regressions", () => {
+  test("overdue runAt jobs fire in exact registration order [1, 2]", async () => {
+    vi.useFakeTimers();
+    const T0 = 1_700_000_000_000;
+    vi.setSystemTime(T0);
+
+    const t = createTest();
+    try {
+      await t.run(async (ctx) => {
+        await ctx.scheduler.runAt(T0 - 100, internal.clock.recordTick, {
+          label: "first-registered",
+          at: 1,
+        });
+        await ctx.scheduler.runAt(T0 - 200, internal.clock.recordTick, {
+          label: "second-registered",
+          at: 2,
+        });
+      });
+
+      vi.runOnlyPendingTimers();
+      await t.finishInProgressScheduledFunctions();
+
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.at)).toEqual([1, 2]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("vi.setSystemTime(+500) followed by vi.advanceTimersByTime(110) fires only the 100ms job and not the 200ms job", async () => {
+    vi.useFakeTimers();
+    const T0 = 1_700_000_000_000;
+    vi.setSystemTime(T0);
+
+    const t = createTest();
+    try {
+      await t.run(async (ctx) => {
+        await ctx.scheduler.runAfter(100, internal.clock.recordTick, {
+          label: "at-100ms",
+          at: 100,
+        });
+        await ctx.scheduler.runAfter(200, internal.clock.recordTick, {
+          label: "at-200ms",
+          at: 200,
+        });
+      });
+
+      vi.setSystemTime(T0 + 500);
+      vi.advanceTimersByTime(110);
+      await t.finishInProgressScheduledFunctions();
+
+      const midTicks = await t.query(api.clock.listTicks, {});
+      expect(midTicks.map((r) => r.label)).toEqual(["at-100ms"]);
+
+      vi.advanceTimersByTime(100);
+      await t.finishInProgressScheduledFunctions();
+
+      const endTicks = await t.query(api.clock.listTicks, {});
+      expect(endTicks.map((r) => r.label)).toEqual(["at-100ms", "at-200ms"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("vi.getTimerCount() reports 3 for 3 scheduled jobs and vi.runOnlyPendingTimers() fires all 3", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      await t.run(async (ctx) => {
+        await ctx.scheduler.runAfter(1_000, internal.clock.recordTick, {
+          label: "t1",
+          at: 1,
+        });
+        await ctx.scheduler.runAfter(2_000, internal.clock.recordTick, {
+          label: "t2",
+          at: 2,
+        });
+        await ctx.scheduler.runAfter(3_000, internal.clock.recordTick, {
+          label: "t3",
+          at: 3,
+        });
+      });
+
+      expect(vi.getTimerCount()).toBe(3);
+
+      vi.runOnlyPendingTimers();
+      await t.finishInProgressScheduledFunctions();
+
+      expect(vi.getTimerCount()).toBe(0);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["t1", "t2", "t3"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("real-timer runAfter(60_000) stays isolated when mixed with real runAfter(0) and fake runAfter(120_000)", async () => {
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 60_000,
+        label: "real-60s-should-not-run",
+      });
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 0,
+        label: "real-0ms",
+      });
+
+      vi.useFakeTimers();
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 120_000,
+        label: "fake-120s",
+      });
+
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      vi.useRealTimers();
+
+      const ticks = await t.query(api.clock.listTicks, {});
+      const labels = ticks.map((r) => r.label).sort();
+      expect(labels).toEqual(["fake-120s", "real-0ms"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("t.dispose() followed by vi.useRealTimers() during active finishAllScheduledFunctions pump settles cleanly", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      const started = new Promise<void>((resolve) => {
+        slowActionStarted = resolve;
+      });
+      await t.mutation(api.clock.scheduleSlowAction, {});
+
+      const drainPromise = t.finishAllScheduledFunctions(vi.runAllTimers);
+      await started;
+
+      t.dispose();
+      vi.useRealTimers();
+
+      await expect(drainPromise).resolves.toBeUndefined();
+      slowActionRelease?.();
+    } finally {
+      slowActionRelease?.();
+      t.dispose();
+    }
+  });
+
+  test("ctx.scheduler.cancel(id) clears timer on commit and preserves timer on rollback", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    try {
+      const jobId = await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 1_000,
+        label: "cancel-test",
+      });
+      expect(vi.getTimerCount()).toBe(1);
+
+      await expect(
+        t.mutation(async (ctx) => {
+          await ctx.scheduler.cancel(jobId);
+          throw new Error("rollback-cancel");
+        }),
+      ).rejects.toThrow("rollback-cancel");
+      expect(vi.getTimerCount()).toBe(1);
+
+      await t.mutation(api.clock.cancelInMutation, { id: jobId });
+      expect(vi.getTimerCount()).toBe(0);
+
+      vi.advanceTimersByTime(5_000);
+      await t.finishInProgressScheduledFunctions();
+      expect(await t.query(api.clock.listTicks, {})).toEqual([]);
     } finally {
       t.dispose();
     }

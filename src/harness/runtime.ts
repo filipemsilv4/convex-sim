@@ -62,6 +62,7 @@ import {
 import type {
   ComponentDbSnapshot,
   DocumentId,
+  NormalizeMode,
   OccReadInterval,
   OccWriteDelta,
   OccWriteEntry,
@@ -77,6 +78,7 @@ import {
 import {
   computeConvexValueSize,
   hasPendingValues,
+  isSimpleObject,
   normalizeAndCloneConvexValue,
   substituteCommitTs,
 } from "../engine/values.js";
@@ -213,6 +215,17 @@ function deserializeConvexErrorData(thrown: unknown): unknown {
     } catch {}
   }
   return thrown;
+}
+
+function captureArgs(args: any, mode: NormalizeMode): any {
+  if (!isSimpleObject(args)) {
+    return args;
+  }
+  try {
+    return normalizeAndCloneConvexValue(args, mode);
+  } catch {
+    return args;
+  }
 }
 
 function normalizeThrownError(thrown: unknown): unknown {
@@ -352,6 +365,7 @@ export class TransactionManager {
     parentLayer: TransactionLayer | null,
     parentLockForChain: NestedLock | undefined,
     transactionLimits?: Partial<TransactionMetrics>,
+    readOnly = false,
   ): TransactionLayer {
     const depth = this._layers.length + 1;
     const lock = new NestedLock(this, parentLockForChain, this._txEpoch);
@@ -361,6 +375,7 @@ export class TransactionManager {
       parent: parentLayer,
       lock,
       active: true,
+      readOnly,
       dirtyComponents: new Set(),
     };
     lock.layer = layer;
@@ -409,11 +424,21 @@ export class TransactionManager {
           "Cannot perform writes while a stale snapshot query is active.",
         );
       }
+      if (isWrite && parentLayer.readOnly) {
+        throw new Error(
+          "Cannot start a mutation or write transaction inside a read-only query transaction.",
+        );
+      }
     } else {
       await this._acquireTopLevelLock();
       this._initRootEpochState();
     }
-    return this._pushLayer(parentLayer, parentLockForChain, transactionLimits);
+    return this._pushLayer(
+      parentLayer,
+      parentLockForChain,
+      transactionLimits,
+      !isWrite,
+    );
   }
 
   private _assertLayerAncestorsActive(layer: TransactionLayer): void {
@@ -440,6 +465,74 @@ export class TransactionManager {
       throw new Error(
         "Cannot use parent transaction while a nested transaction is active.",
       );
+    }
+  }
+
+  assertUsableLayer(layer?: TransactionLayer): TransactionLayer | undefined {
+    if (!this._locked || this._layers.length === 0) {
+      throw new Error("Parent transaction is no longer active.");
+    }
+    const frameLayer = findNestedLock(this)?.layer;
+    const target = layer ?? frameLayer;
+    if (target === undefined) {
+      return undefined;
+    }
+    this._assertLayerAncestorsActive(target);
+    if (frameLayer !== undefined && frameLayer !== target) {
+      for (let l = frameLayer; l.parent !== null; l = l.parent) {
+        if (l.parent === target) {
+          throw new Error(
+            "Cannot use parent transaction while a nested transaction is active.",
+          );
+        }
+      }
+    }
+    return target;
+  }
+
+  async acquireLayerTurn(layer?: TransactionLayer): Promise<() => void> {
+    const target = this.assertUsableLayer(layer);
+    if (target === undefined) {
+      return () => {};
+    }
+    const pending = target.lock.acquire();
+    if (pending !== undefined) {
+      await pending;
+    }
+    try {
+      this.assertActiveLayer(target);
+    } catch (err) {
+      target.lock.release();
+      throw err;
+    }
+    return () => target.lock.release();
+  }
+
+  runInLayer<T>(
+    layer: TransactionLayer | undefined,
+    op: () => T,
+  ): T | Promise<T> {
+    const target = this.assertUsableLayer(layer);
+    if (target === undefined || !target.lock.held) {
+      this.assertActiveLayer(target);
+      return op();
+    }
+    return this._runQueued(target, op);
+  }
+
+  private async _runQueued<T>(
+    layer: TransactionLayer,
+    op: () => T,
+  ): Promise<T> {
+    const pending = layer.lock.acquire();
+    if (pending !== undefined) {
+      await pending;
+    }
+    try {
+      this.assertActiveLayer(layer);
+      return op();
+    } finally {
+      layer.lock.release();
     }
   }
 
@@ -655,13 +748,14 @@ export class TransactionManager {
     }
     this._occMode = true;
     this._initRootEpochState();
-    return this._pushLayer(null, undefined);
+    return this._pushLayer(null, undefined, undefined, false);
   }
 
   extractOccTrial(layer: TransactionLayer): {
     readIntervalsByComponent: Map<string, OccReadInterval[]>;
     deltasByComponent: Map<string, OccWriteDelta>;
     stagedJobs: ScheduledJobEntry[];
+    stagedCancels: DocumentId[];
   } {
     try {
       this._unwindLayersAbove(layer.depth);
@@ -697,11 +791,16 @@ export class TransactionManager {
           this._componentLayerDepth.delete(db);
         }
       }
-      const stagedJobs = (
+      const { jobs: stagedJobs, cancels: stagedCancels } = (
         this._convexGlobal.scheduler as Scheduler
       ).extractAndRollbackTopLayer();
       this._metricsTracker?.rollback();
-      return { readIntervalsByComponent, deltasByComponent, stagedJobs };
+      return {
+        readIntervalsByComponent,
+        deltasByComponent,
+        stagedJobs,
+        stagedCancels,
+      };
     } finally {
       this._occMode = false;
       this._endTransaction(false);
@@ -726,6 +825,10 @@ export class TransactionManager {
   }
 
   private _endTransaction(releaseLock: boolean): void {
+    for (const comp of this._convexGlobal.components.values()) {
+      comp.db.clearQueryResults();
+      comp.db.clearOccState();
+    }
     this._txEpoch += 1;
     this._udfTime = null;
     this._metricsTracker = null;
@@ -807,7 +910,14 @@ export function setDefaultModulesProvider(
   defaultModulesProvider = provider;
 }
 
-const moduleCacheBySpec = new WeakMap<
+interface CachedSpecifiedModules {
+  readonly keys: string[];
+  readonly values: Array<() => Promise<any>>;
+  readonly resolver: (path: string) => Promise<any>;
+}
+
+const specifiedModuleCache = new WeakMap<object, CachedSpecifiedModules>();
+const defaultModuleCache = new WeakMap<
   object,
   (path: string) => Promise<any>
 >();
@@ -836,27 +946,42 @@ function moduleCache(
   specifiedModules?: Record<string, () => Promise<any>>,
 ): (path: string) => Promise<any> {
   if (specifiedModules !== undefined) {
-    const cached = moduleCacheBySpec.get(specifiedModules);
-    if (cached !== undefined) {
-      return cached;
+    const keys = rawKeys(specifiedModules);
+    const cached = specifiedModuleCache.get(specifiedModules);
+    if (cached !== undefined && cached.keys.length === keys.length) {
+      let unchanged = true;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (cached.keys[i] !== k || cached.values[i] !== specifiedModules[k]) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) {
+        return cached.resolver;
+      }
     }
     const resolver = buildModuleResolver(specifiedModules, true);
-    moduleCacheBySpec.set(specifiedModules, resolver);
+    const values = new Array<() => Promise<any>>(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      values[i] = specifiedModules[keys[i]!]!;
+    }
+    specifiedModuleCache.set(specifiedModules, { keys, values, resolver });
     return resolver;
   }
 
-  const cachedDefault = moduleCacheBySpec.get(defaultModulesProvider);
+  const cachedDefault = defaultModuleCache.get(defaultModulesProvider);
   if (cachedDefault !== undefined) {
     return cachedDefault;
   }
   const modules = defaultModulesProvider();
-  const cachedByObj = moduleCacheBySpec.get(modules);
+  const cachedByObj = defaultModuleCache.get(modules);
   if (cachedByObj !== undefined) {
     return cachedByObj;
   }
   const resolver = buildModuleResolver(modules, false);
-  moduleCacheBySpec.set(modules, resolver);
-  moduleCacheBySpec.set(defaultModulesProvider, resolver);
+  defaultModuleCache.set(modules, resolver);
+  defaultModuleCache.set(defaultModulesProvider, resolver);
   return resolver;
 }
 
@@ -1222,6 +1347,13 @@ export type TestConvexForDataModel<DataModel extends GenericDataModel> = {
     ) => Promise<Output>,
   ) => Promise<Output>;
 
+  runInComponent: <Output>(
+    componentPath: string,
+    func: (
+      ctx: GenericMutationCtx<any> & Pick<GenericActionCtx<any>, "storage">,
+    ) => Promise<Output>,
+  ) => Promise<Output>;
+
   fetch(pathQueryFragment: string, init?: RequestInit): Promise<Response>;
 
   finishInProgressScheduledFunctions: () => Promise<void>;
@@ -1240,7 +1372,7 @@ export type TestConvexForDataModel<DataModel extends GenericDataModel> = {
   ): TestConvexForDataModel<DataModel>;
 
   jwks(): Promise<DeploymentJwks>;
-};
+} & TestConvexSimExtensions<DataModel>;
 
 export type TestConvexRoot<DataModel extends GenericDataModel> = {
   registerComponent: <ComponentApi = unknown>(
@@ -1271,28 +1403,13 @@ type TestConvexSimExtensions<DataModel extends GenericDataModel> = {
 };
 
 export type TestConvexSimForDataModel<DataModel extends GenericDataModel> =
-  Omit<
-    TestConvexForDataModel<DataModel>,
-    "withIdentity" | "withRequestMetadata"
-  > & {
-    withIdentity(
-      identity: Partial<UserIdentity>,
-    ): TestConvexSimForDataModel<DataModel>;
-    withRequestMetadata(
-      metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
-    ): TestConvexSimForDataModel<DataModel>;
-  } & TestConvexSimExtensions<DataModel>;
+  TestConvexForDataModel<DataModel>;
 
-export type TestConvexSimRoot<DataModel extends GenericDataModel> = {
-  registerComponent: <ComponentApi = unknown>(
-    componentPath: string,
-    schema: SchemaDefinition<GenericSchema, boolean>,
-    glob: Record<string, () => Promise<any>>,
-  ) => ComponentApi;
-} & TestConvexSimForDataModel<DataModel>;
+export type TestConvexSimRoot<DataModel extends GenericDataModel> =
+  TestConvexRoot<DataModel>;
 
 export type TestConvexSim<SchemaDef extends SchemaDefinition<any, boolean>> =
-  TestConvexSimRoot<DataModelFromSchemaDefinition<SchemaDef>>;
+  TestConvex<SchemaDef>;
 
 function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
   convexGlobal: ConvexGlobal,
@@ -1774,6 +1891,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
       }
       tm.ensureComponentWritable(db, layer);
       db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+      scheduler.stageCancel(id);
     }
 
     const hooks: InternalHooks = {
@@ -1791,6 +1909,18 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
       },
       assertActiveLayer(layer?: TransactionLayer): void {
         tm.assertActiveLayer(layer);
+      },
+      assertUsableLayer(layer?: TransactionLayer): TransactionLayer | undefined {
+        return tm.assertUsableLayer(layer);
+      },
+      acquireLayerTurn(layer?: TransactionLayer): Promise<() => void> {
+        return tm.acquireLayerTurn(layer);
+      },
+      runInLayer<T>(
+        layer: TransactionLayer | undefined,
+        op: () => T,
+      ): T | Promise<T> {
+        return tm.runInLayer(layer, op);
       },
       getActiveLayerForCurrentFrame(): TransactionLayer | null {
         return tm.getActiveLayerForCurrentFrame();
@@ -1812,7 +1942,8 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
       },
       async runInComponent<T>(
         componentPath: string,
-        fn: () => Promise<T>,
+        fn: (ctx: any) => Promise<T>,
+        fromTopLevel = false,
       ): Promise<T> {
         return await withActiveParentLock((parentLayer) =>
           runTxWithHandler({
@@ -1822,6 +1953,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
             functionPath: { componentPath, udfPath: "custom" },
             parentLayer,
             isRunCtx: true,
+            fromTopLevel,
           }),
         );
       },
@@ -1832,6 +1964,12 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         transactionLimits?: Partial<TransactionMetrics>,
         fromTopLevel = false,
       ): Promise<any> {
+        const ownLock = findNestedLock(tm, false);
+        const isNested = ownLock !== null && ownLock.transactionActive;
+        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
+        const capturedLimits = transactionLimits
+          ? { ...transactionLimits }
+          : undefined;
         return await withActiveParentLock(async (parentLayer) => {
           const resolved = await resolveFunction(
             convexGlobal,
@@ -1843,17 +1981,17 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
           }
           validateFunctionArgs(
             resolved.args,
-            args ?? {},
+            capturedArgs ?? {},
             resolved.functionPath.udfPath,
             parentLayer !== null,
           );
           return await runTxWithHandler({
             kind: "query",
             handler: resolved.handler,
-            args,
+            args: capturedArgs,
             functionPath: resolved.functionPath,
             parentLayer,
-            transactionLimits,
+            transactionLimits: capturedLimits,
             isInternal: resolved.isInternal,
             validateResult: (result) =>
               validateFunctionReturn(
@@ -1872,6 +2010,10 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         args: any,
         transactionLimits?: Partial<TransactionMetrics>,
       ): Promise<any> {
+        const capturedArgs = captureArgs(args, "nestedArgs");
+        const capturedLimits = transactionLimits
+          ? { ...transactionLimits }
+          : undefined;
         return await withActiveParentLock(async (parentLayer) => {
           if (parentLayer === null) {
             throw new Error("Parent transaction is no longer active.");
@@ -1886,7 +2028,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
             tm.assertActiveLayer(parentLayer);
             validateFunctionArgs(
               resolved.args,
-              args ?? {},
+              capturedArgs ?? {},
               resolved.functionPath.udfPath,
               true,
             );
@@ -1894,10 +2036,10 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
             return await runTxWithHandler({
               kind: "query",
               handler: resolved.handler,
-              args,
+              args: capturedArgs,
               functionPath: resolved.functionPath,
               parentLayer,
-              transactionLimits,
+              transactionLimits: capturedLimits,
               isInternal: resolved.isInternal,
               validateResult: (result) =>
                 validateFunctionReturn(
@@ -1921,6 +2063,12 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         transactionLimits?: Partial<TransactionMetrics>,
         fromTopLevel = false,
       ): Promise<any> {
+        const ownLock = findNestedLock(tm, false);
+        const isNested = ownLock !== null && ownLock.transactionActive;
+        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
+        const capturedLimits = transactionLimits
+          ? { ...transactionLimits }
+          : undefined;
         return await withActiveParentLock(async (parentLayer) => {
           const resolved = await resolveFunction(
             convexGlobal,
@@ -1932,17 +2080,17 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
           }
           validateFunctionArgs(
             resolved.args,
-            args ?? {},
+            capturedArgs ?? {},
             resolved.functionPath.udfPath,
             parentLayer !== null,
           );
           return await runTxWithHandler({
             kind: "mutation",
             handler: resolved.handler,
-            args,
+            args: capturedArgs,
             functionPath: resolved.functionPath,
             parentLayer,
-            transactionLimits,
+            transactionLimits: capturedLimits,
             isInternal: resolved.isInternal,
             validateResult: (result) =>
               validateFunctionReturn(
@@ -1961,6 +2109,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         args: any,
         fromTopLevel = false,
       ): Promise<any> {
+        const capturedArgs = captureArgs(args, "actionArgs");
         const resolved = await resolveFunction(
           convexGlobal,
           functionPath,
@@ -1968,13 +2117,13 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         );
         validateFunctionArgs(
           resolved.args,
-          args ?? {},
+          capturedArgs ?? {},
           resolved.functionPath.udfPath,
           false,
         );
         return await runActionWithHandler(
           resolved.handler,
-          args,
+          capturedArgs,
           resolved.functionPath,
           resolved.isInternal,
           (result) =>
@@ -2063,11 +2212,17 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
 
       async query(fnOrRef: any, args?: any): Promise<any> {
         if (typeof fnOrRef === "function") {
+          const ownLock = findNestedLock(tm, false);
+          const isNested = ownLock !== null && ownLock.transactionActive;
+          const capturedArgs = captureArgs(
+            args ?? {},
+            isNested ? "nestedArgs" : "args",
+          );
           return await withActiveParentLock((parentLayer) =>
             runTxWithHandler({
               kind: "query",
               handler: fnOrRef,
-              args: args ?? {},
+              args: capturedArgs,
               functionPath: {
                 componentPath: ROOT_COMPONENT_PATH,
                 udfPath: "inline",
@@ -2086,11 +2241,17 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
 
       async mutation(fnOrRef: any, args?: any): Promise<any> {
         if (typeof fnOrRef === "function") {
+          const ownLock = findNestedLock(tm, false);
+          const isNested = ownLock !== null && ownLock.transactionActive;
+          const capturedArgs = captureArgs(
+            args ?? {},
+            isNested ? "nestedArgs" : "args",
+          );
           return await withActiveParentLock((parentLayer) =>
             runTxWithHandler({
               kind: "mutation",
               handler: fnOrRef,
-              args: args ?? {},
+              args: capturedArgs,
               functionPath: {
                 componentPath: ROOT_COMPONENT_PATH,
                 udfPath: "inline",
@@ -2143,19 +2304,22 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
       },
 
       async fun(functionPath: FunctionPath, args: any): Promise<any> {
+        const ownLock = findNestedLock(tm, false);
+        const isNested = ownLock !== null && ownLock.transactionActive;
+        const capturedArgs = captureArgs(args, isNested ? "nestedArgs" : "args");
         const { func } = await resolveFunction(
           convexGlobal,
           functionPath,
           "any",
         );
         if (func.isQuery) {
-          return await hooks.queryFromPath(functionPath, args);
+          return await hooks.queryFromPath(functionPath, capturedArgs);
         }
         if (func.isMutation) {
-          return await hooks.mutationFromPath(functionPath, args);
+          return await hooks.mutationFromPath(functionPath, capturedArgs);
         }
         if (func.isAction) {
-          return await hooks.actionFromPath(functionPath, args);
+          return await hooks.actionFromPath(functionPath, capturedArgs);
         }
         throw new Error(
           `Expected a Convex function at "${functionPath.udfPath}"`,
@@ -2471,7 +2635,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
     }
 
     const wasArmed = scheduler.isArmed;
-    scheduler.disarmWakeupTimer();
+    scheduler.disarmAllTimers();
 
     for (const existingPath of Array.from(convexGlobal.components.keys())) {
       if (!internal.componentSnapshots.has(existingPath)) {
@@ -2560,6 +2724,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
       readIntervalsByComponent: Map<string, OccReadInterval[]>;
       deltasByComponent: Map<string, OccWriteDelta>;
       stagedJobs: ScheduledJobEntry[];
+      stagedCancels: DocumentId[];
     };
 
     const trials: TrialCapture[] = [];
@@ -2646,7 +2811,7 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
           });
         }
       }
-      targetScheduler.commitExternalJobs(trial.stagedJobs);
+      targetScheduler.commitExternalJobs(trial.stagedJobs, trial.stagedCancels);
       const finalResult = substituteCommitTs(trial.rawResult, commitTs);
       committed.push({ index: trial.originalIndex, result: finalResult });
       results[trial.originalIndex] = {
@@ -2789,6 +2954,13 @@ function createRuntimeFromGlobal<DataModel extends GenericDataModel>(
         )) as TestConvexForDataModel<DataModel>["action"],
       run: <Output>(handler: any): Promise<Output> =>
         runWithConvexGlobal(convexGlobal, () => hooks.run<Output>(handler)),
+      runInComponent: <Output>(
+        componentPath: string,
+        handler: (ctx: any) => Promise<Output>,
+      ): Promise<Output> =>
+        runWithConvexGlobal(convexGlobal, () =>
+          hooks.runInComponent<Output>(componentPath, handler, true),
+        ),
       fetch: (path: string, init?: RequestInit) =>
         runWithConvexGlobal(convexGlobal, () => hooks.fetch(path, init)),
       finishInProgressScheduledFunctions: () =>
@@ -3049,7 +3221,7 @@ async function cancelInstanceScheduledFunctions(
   let canceled = 0;
 
   await runWithConvexGlobal(convexGlobal, async () => {
-    const layer = await tm.beginLayer(null, undefined);
+    const layer = await tm.beginLayer(null, undefined, undefined, true);
     try {
       for (const comp of convexGlobal.components.values()) {
         const cursor = comp.db.openQueryStream({

@@ -14,7 +14,7 @@ import {
 import { Triggers } from "convex-helpers/server/triggers";
 import { wrapDatabaseWriter } from "convex-helpers/server/rowLevelSecurity";
 import { filter } from "convex-helpers/server/filter";
-import { defineTestApp, type TestConvexSim } from "../src/index.js";
+import { defineTestApp } from "../src/index.js";
 
 const schema = defineSchema({
   results: defineTable({
@@ -86,7 +86,7 @@ const rlsMutation = customMutation(
   }),
 );
 
-const { api, internal, createTest: _createTest } = app.defineModules({
+const { api, internal, createTest } = app.defineModules({
   work: {
     doubleNumber: app.internalAction({
       args: { n: v.number() },
@@ -277,9 +277,6 @@ const { api, internal, createTest: _createTest } = app.defineModules({
     }),
   },
 });
-
-const createTest = (options?: Parameters<typeof _createTest>[0]) =>
-  _createTest(options) as TestConvexSim<typeof schema>;
 
 afterEach(() => {
   vi.unstubAllGlobals();

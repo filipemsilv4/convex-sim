@@ -384,6 +384,27 @@ describe.skipIf(!oracleEnabled)(
       expect(simStates).toEqual({ ok: "success", fail: "failed" });
     });
 
+    test("Fidelity 8: Promise.all interleaving runQuery/runMutation with parent db ops matches real convex-local-backend", async () => {
+      const [simMutRes, realMutRes] = await Promise.all([
+        sim.mutation(mRef("fidelity8_promiseAllMutationInterleave"), {}),
+        client.mutation(mRef("fidelity8_promiseAllMutationInterleave"), {}),
+      ]);
+
+      expect(simMutRes).toEqual(realMutRes);
+      expect(simMutRes.finalLogs).toContain("seed");
+      expect(simMutRes.finalLogs).toContain("child-ok");
+      expect(simMutRes.finalLogs).toContain("parent-ok");
+      expect(simMutRes.finalLogs).toContain("parent-survived");
+      expect(simMutRes.finalLogs).not.toContain("child-rolled-back");
+
+      const [simQueryRes, realQueryRes] = await Promise.all([
+        sim.query(qRef("fidelity8_promiseAllQueryInterleave"), {}),
+        client.query(qRef("fidelity8_promiseAllQueryInterleave"), {}),
+      ]);
+
+      expect(simQueryRes).toEqual(realQueryRes);
+    });
+
     test("fast-check randomized differential fuzzing: mutations, heterogeneous index ranges, .filter(), and .paginate()", async () => {
       const heterogeneousValueArb: fc.Arbitrary<{
         hasVal: boolean;

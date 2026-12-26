@@ -106,6 +106,7 @@ export interface TransactionLayer {
   readonly parent: TransactionLayer | null;
   readonly lock: NestedLock;
   active: boolean;
+  readonly readOnly: boolean;
   readonly dirtyComponents: Set<PersistentDatabase>;
 }
 
@@ -121,6 +122,10 @@ export class NestedLock {
     readonly parent: NestedLock | undefined,
     readonly txEpoch = 0,
   ) {}
+
+  get held(): boolean {
+    return this._locked;
+  }
 
   acquire(): Promise<void> | void {
     if (!this._locked) {

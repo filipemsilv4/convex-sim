@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
-import { defineTestApp, type TestConvexSim } from "../src/index.js";
+import { defineTestApp } from "../src/index.js";
 
 const schema = defineSchema({
   articles: defineTable({
@@ -19,7 +19,7 @@ const schema = defineSchema({
 
 const app = defineTestApp({ schema });
 
-const { api, createTest: _createTest } = app.defineModules({
+const { api, createTest } = app.defineModules({
   articles: {
     seed: app.mutation({
       args: {},
@@ -80,9 +80,6 @@ const { api, createTest: _createTest } = app.defineModules({
     }),
   },
 });
-
-const createTest = (options?: Parameters<typeof _createTest>[0]) =>
-  _createTest(options) as TestConvexSim<typeof schema>;
 
 describe("t.profile(fn) and t.explain(fn) query profiler", () => {
   test("detects FullTableScan vs IndexRange and counts rowsScanned vs rowsReturned accurately", async () => {

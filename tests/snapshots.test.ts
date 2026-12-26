@@ -8,7 +8,6 @@ import {
   settleScheduledFunctions,
   unfinishedScheduledFunctions,
   type ScheduledFunctionFailureEvent,
-  type TestConvexSim,
 } from "../src/index.js";
 import counterTest from "../convex/counter/test.js";
 
@@ -34,7 +33,7 @@ const app = defineTestApp({
 let actionGateResolve: (() => void) | null = null;
 let actionStartedResolve: (() => void) | null = null;
 
-const { api, internal, createTest: _createTest } = app.defineModules({
+const { api, internal, createTest } = app.defineModules({
   items: {
     add: app.mutation({
       args: { name: v.string(), count: v.number() },
@@ -170,9 +169,6 @@ const { api, internal, createTest: _createTest } = app.defineModules({
     }),
   },
 });
-
-const createTest = (options?: Parameters<typeof _createTest>[0]) =>
-  _createTest(options) as TestConvexSim<typeof schema>;
 
 const disposeSymbol: typeof Symbol.dispose =
   (Symbol as unknown as { dispose?: typeof Symbol.dispose }).dispose ??

@@ -565,7 +565,10 @@ function normalizeInner(
     if (!trackPaths && depth > 0) {
       throw RETRY_WITH_PATHS;
     }
-    throw unsupportedTypeError(context, "", value, originalValue);
+    const ctorName = (value as { constructor?: { name?: string } })?.constructor
+      ?.name;
+    const typeName = ctorName ? `${ctorName} ` : "";
+    throw unsupportedTypeError(context, typeName, value, originalValue);
   }
 
   const proto = rawGetPrototypeOf(value) as {
@@ -658,13 +661,13 @@ function normalizeInner(
       if (!trackPaths && depth > 0) {
         throw RETRY_WITH_PATHS;
       }
-      throw unsupportedTypeError(context, "Set ", [...value], originalValue);
+      throw unsupportedTypeError(context, "Set", [...value], originalValue);
     }
     if (value instanceof Map) {
       if (!trackPaths && depth > 0) {
         throw RETRY_WITH_PATHS;
       }
-      throw unsupportedTypeError(context, "Map ", [...value], originalValue);
+      throw unsupportedTypeError(context, "Map", [...value], originalValue);
     }
     if (proto?.constructor?.name !== "Object") {
       if (!trackPaths && depth > 0) {

@@ -1494,7 +1494,7 @@ describe("TransactionLayer ownership, isolation, storage, reentrancy, auth, and 
     }
   });
 
-  test("concurrent parent is blocked from writing into a suspended child's uncommitted layer", async () => {
+  test("concurrent parent write queues behind suspended child and commits cleanly when child rolls back", async () => {
     const schema = defineSchema({
       items: defineTable({ label: v.string() }),
     });
@@ -1529,18 +1529,23 @@ describe("TransactionLayer ownership, isolation, storage, reentrancy, auth, and 
         const childP = ctx.runMutation("mod:suspendedChild" as any, {});
         await childSuspendedPromise;
 
-        await expect(
-          ctx.db.insert("items", { label: "parent-concurrent" }),
-        ).rejects.toThrow(/while a nested transaction is active/i);
+        const parentInsertP = ctx.db.insert("items", {
+          label: "parent-concurrent",
+        });
 
         releaseChild();
         await expect(childP).rejects.toThrow("child-rolled-back");
+        const insertedId = await parentInsertP;
+        expect(typeof insertedId).toBe("string");
 
         await ctx.db.insert("items", { label: "parent-after-child" });
       });
 
       const rows = await t.query((ctx) => ctx.db.query("items").collect());
-      expect(rows.map((d) => d.label)).toEqual(["parent-after-child"]);
+      expect(rows.map((d) => d.label)).toEqual([
+        "parent-concurrent",
+        "parent-after-child",
+      ]);
     } finally {
       releaseChild();
       t.dispose();
@@ -1998,5 +2003,760 @@ describe("TransactionLayer ownership, isolation, storage, reentrancy, auth, and 
     db.commit(1700000000000_000_000n);
     expect(db.isPendingFile(id)).toBe(false);
     expect(db.getFile(id)).toBeNull();
+  });
+
+  test("delayed multi-step Promise.all inside parent query, mutation, and t.run interleaves ctx.runQuery with sequential ctx.db.get and ctx.db.query", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    const mod = {
+      childRead: internalQueryGeneric({
+        args: {},
+        handler: async (ctx) => {
+          await Promise.resolve();
+          const rows = await ctx.db.query("items").collect();
+          return rows.map((d) => d.label);
+        },
+      }),
+      parentQuery: internalQueryGeneric({
+        args: { id: v.id("items") },
+        handler: async (ctx, { id }) => {
+          const [childLabels, parentStep] = await Promise.all([
+            ctx.runQuery("mod:childRead" as any, {}),
+            (async () => {
+              const first = await ctx.db.get(id);
+              const all = await ctx.db.query("items").collect();
+              return {
+                firstLabel: first?.label ?? null,
+                count: all.length,
+              };
+            })(),
+          ]);
+          return { childLabels, parentStep };
+        },
+      }),
+      parentMutation: internalMutationGeneric({
+        args: { id: v.id("items") },
+        handler: async (ctx, { id }) => {
+          const [childLabels, parentStep] = await Promise.all([
+            ctx.runQuery("mod:childRead" as any, {}),
+            (async () => {
+              const first = await ctx.db.get(id);
+              const all = await ctx.db.query("items").collect();
+              return {
+                firstLabel: first?.label ?? null,
+                count: all.length,
+              };
+            })(),
+          ]);
+          return { childLabels, parentStep };
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      const id = await t.run(async (ctx) => {
+        const firstId = await ctx.db.insert("items", { label: "a" });
+        await ctx.db.insert("items", { label: "b" });
+        return firstId;
+      });
+
+      const qRes = await t.query("mod:parentQuery" as any, { id });
+      expect(qRes).toEqual({
+        childLabels: ["a", "b"],
+        parentStep: { firstLabel: "a", count: 2 },
+      });
+
+      const mRes = await t.mutation("mod:parentMutation" as any, { id });
+      expect(mRes).toEqual({
+        childLabels: ["a", "b"],
+        parentStep: { firstLabel: "a", count: 2 },
+      });
+
+      const runRes = await t.run(async (ctx) => {
+        const [childLabels, parentStep] = await Promise.all([
+          ctx.runQuery("mod:childRead" as any, {}),
+          (async () => {
+            const first = await ctx.db.get(id);
+            const all = await ctx.db.query("items").collect();
+            return {
+              firstLabel: first?.label ?? null,
+              count: all.length,
+            };
+          })(),
+        ]);
+        return { childLabels, parentStep };
+      });
+      expect(runRes).toEqual({
+        childLabels: ["a", "b"],
+        parentStep: { firstLabel: "a", count: 2 },
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("delayed Promise.all mixing ctx.runMutation and ctx.db.insert handles both child commit and caught child rollback", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    const mod = {
+      childInsertOk: internalMutationGeneric({
+        args: { label: v.string() },
+        handler: async (ctx, { label }) => {
+          await Promise.resolve();
+          await ctx.db.insert("items", { label });
+          return label;
+        },
+      }),
+      childInsertFail: internalMutationGeneric({
+        args: { label: v.string() },
+        handler: async (ctx, { label }) => {
+          await ctx.db.insert("items", { label });
+          await Promise.resolve();
+          throw new Error("child-boom");
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      await t.mutation(async (ctx) => {
+        await Promise.all([
+          ctx.runMutation("mod:childInsertOk" as any, { label: "child-ok" }),
+          (async () => {
+            await Promise.resolve();
+            await ctx.db.insert("items", { label: "parent-ok" });
+          })(),
+        ]);
+      });
+
+      expect(
+        (await t.query((ctx) => ctx.db.query("items").collect())).map(
+          (d) => d.label,
+        ),
+      ).toEqual(["child-ok", "parent-ok"]);
+
+      await t.mutation(async (ctx) => {
+        const [childOutcome, parentId] = await Promise.all([
+          ctx
+            .runMutation("mod:childInsertFail" as any, {
+              label: "child-must-rollback",
+            })
+            .catch((err: unknown) =>
+              err instanceof Error ? err.message : String(err),
+            ),
+          (async () => {
+            await Promise.resolve();
+            return await ctx.db.insert("items", { label: "parent-survived" });
+          })(),
+        ]);
+        expect(childOutcome).toBe("child-boom");
+        expect(typeof parentId).toBe("string");
+      });
+
+      expect(
+        (await t.query((ctx) => ctx.db.query("items").collect())).map(
+          (d) => d.label,
+        ),
+      ).toEqual(["child-ok", "parent-ok", "parent-survived"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("sibling ctx.runQuery and ctx.runMutation calls in Promise.all including delayed sibling start cleanly", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    const mod = {
+      readCount: internalQueryGeneric({
+        args: {},
+        handler: async (ctx) => {
+          await Promise.resolve();
+          return (await ctx.db.query("items").collect()).length;
+        },
+      }),
+      addLabel: internalMutationGeneric({
+        args: { label: v.string() },
+        handler: async (ctx, { label }) => {
+          await Promise.resolve();
+          await ctx.db.insert("items", { label });
+          return label;
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      const mutRes = await t.mutation(async (ctx) => {
+        return await Promise.all([
+          ctx.runMutation("mod:addLabel" as any, { label: "first" }),
+          (async () => {
+            await Promise.resolve();
+            return await ctx.runMutation("mod:addLabel" as any, {
+              label: "second-delayed",
+            });
+          })(),
+          (async () => {
+            await Promise.resolve();
+            return await ctx.runQuery("mod:readCount" as any, {});
+          })(),
+        ]);
+      });
+
+      expect(mutRes).toEqual(["first", "second-delayed", 2]);
+
+      const queryRes = await t.query(async (ctx) => {
+        return await Promise.all([
+          ctx.runQuery("mod:readCount" as any, {}),
+          (async () => {
+            await Promise.resolve();
+            return await ctx.runQuery("mod:readCount" as any, {});
+          })(),
+        ]);
+      });
+      expect(queryRes).toEqual([2, 2]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("child capturing parent ctx via closure throws immediately instead of deadlocking", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    let capturedParentCtx: any = null;
+    const mod = {
+      childUsesParentCtx: internalMutationGeneric({
+        args: {},
+        handler: async () => {
+          await expect(
+            capturedParentCtx.db.insert("items", { label: "from-child" }),
+          ).rejects.toThrow(
+            "Cannot use parent transaction while a nested transaction is active.",
+          );
+          await expect(
+            capturedParentCtx.db.query("items").collect(),
+          ).rejects.toThrow(
+            "Cannot use parent transaction while a nested transaction is active.",
+          );
+          return "guarded";
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      const result = await t.mutation(async (ctx) => {
+        capturedParentCtx = ctx;
+        return await ctx.runMutation("mod:childUsesParentCtx" as any, {});
+      });
+      expect(result).toBe("guarded");
+      expect(await t.query((ctx) => ctx.db.query("items").collect())).toEqual(
+        [],
+      );
+    } finally {
+      capturedParentCtx = null;
+      t.dispose();
+    }
+  });
+
+  test("late mutation of args or value objects after queuing db.insert, db.patch, scheduler.runAfter, and runMutation does not affect queued operations", async () => {
+    const schema = defineSchema({
+      items: defineTable({
+        label: v.string(),
+        opt: v.optional(v.string()),
+        meta: v.optional(v.object({ tag: v.string() })),
+      }),
+    });
+
+    let childSuspended!: () => void;
+    const childSuspendedPromise = new Promise<void>((resolve) => {
+      childSuspended = resolve;
+    });
+    let releaseChild!: () => void;
+    const childGate = new Promise<void>((resolve) => {
+      releaseChild = resolve;
+    });
+
+    const mod = {
+      blocker: internalMutationGeneric({
+        args: {},
+        handler: async () => {
+          childSuspended();
+          await childGate;
+        },
+      }),
+      recordItem: internalMutationGeneric({
+        args: { label: v.string(), meta: v.object({ tag: v.string() }) },
+        handler: async (ctx, { label, meta }) => {
+          await ctx.db.insert("items", { label, meta });
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      const patchTargetId = await t.run(async (ctx) =>
+        ctx.db.insert("items", {
+          label: "orig",
+          opt: "delete-me",
+          meta: { tag: "before" },
+        }),
+      );
+
+      await t.mutation(async (ctx) => {
+        const blockerP = ctx.runMutation("mod:blocker" as any, {});
+        await childSuspendedPromise;
+
+        const insertVal = { label: "queued-insert", meta: { tag: "v1" } };
+        const insertP = ctx.db.insert("items", insertVal);
+        insertVal.label = "mutated-insert";
+        insertVal.meta.tag = "mutated-v1";
+
+        const patchVal: {
+          label: string;
+          opt: string | undefined;
+          meta: { tag: string };
+        } = {
+          label: "queued-patch",
+          opt: undefined,
+          meta: { tag: "patched" },
+        };
+        const patchP = ctx.db.patch(patchTargetId, patchVal);
+        patchVal.label = "mutated-patch";
+        patchVal.opt = "should-stay-deleted";
+        patchVal.meta.tag = "mutated-patched";
+
+        const schedArgs = { label: "queued-sched", meta: { tag: "s1" } };
+        const schedP = ctx.scheduler.runAfter(
+          0,
+          "mod:recordItem" as any,
+          schedArgs,
+        );
+        schedArgs.label = "mutated-sched";
+        schedArgs.meta.tag = "mutated-s1";
+
+        const runMutArgs = { label: "queued-runMut", meta: { tag: "m1" } };
+        const runMutP = ctx.runMutation("mod:recordItem" as any, runMutArgs);
+        runMutArgs.label = "mutated-runMut";
+        runMutArgs.meta.tag = "mutated-m1";
+
+        releaseChild();
+        await Promise.all([blockerP, insertP, patchP, schedP, runMutP]);
+      });
+
+      await t.drainScheduled();
+
+      const docs = await t.query((ctx) => ctx.db.query("items").collect());
+      const patched = docs.find((d) => d._id === patchTargetId)!;
+      expect(patched.label).toBe("queued-patch");
+      expect("opt" in patched).toBe(false);
+      expect(patched.meta).toEqual({ tag: "patched" });
+
+      const byLabel = new Map(docs.map((d) => [d.label, d.meta]));
+      expect(byLabel.get("queued-insert")).toEqual({ tag: "v1" });
+      expect(byLabel.get("queued-runMut")).toEqual({ tag: "m1" });
+      expect(byLabel.get("queued-sched")).toEqual({ tag: "s1" });
+      expect(byLabel.has("mutated-insert")).toBe(false);
+      expect(byLabel.has("mutated-runMut")).toBe(false);
+      expect(byLabel.has("mutated-sched")).toBe(false);
+    } finally {
+      releaseChild();
+      t.dispose();
+    }
+  });
+
+  test("wrapped globalThis.Convex syscall bridge supports concurrent Promise.all with runQuery and multi-step db.query/insert", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    const mod = {
+      childRead: internalQueryGeneric({
+        args: {},
+        handler: async (ctx) => {
+          await Promise.resolve();
+          return (await ctx.db.query("items").collect()).map((d) => d.label);
+        },
+      }),
+      parentCombined: internalMutationGeneric({
+        args: {},
+        handler: async (ctx) => {
+          const [childRows, parentRes] = await Promise.all([
+            ctx.runQuery("mod:childRead" as any, {}),
+            (async () => {
+              const before = await ctx.db.query("items").collect();
+              await ctx.db.insert("items", { label: "from-parent" });
+              const after = await ctx.db.query("items").collect();
+              return {
+                beforeCount: before.length,
+                afterLabels: after.map((d) => d.label),
+              };
+            })(),
+          ]);
+          return { childRows, parentRes };
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    const g = globalThis as unknown as { Convex: Record<string, any> };
+    const originalConvex = g.Convex;
+    const seenOps: string[] = [];
+    try {
+      await t.run(async (ctx) => {
+        await ctx.db.insert("items", { label: "seed" });
+      });
+
+      g.Convex = {
+        syscall: (op: string, args: string) => {
+          seenOps.push(op);
+          return originalConvex.syscall(op, args);
+        },
+        asyncSyscall: (op: string, args: string) => {
+          seenOps.push(op);
+          return originalConvex.asyncSyscall(op, args);
+        },
+        jsSyscall: (op: string, args: Record<string, unknown>) =>
+          originalConvex.jsSyscall(op, args),
+      };
+
+      const res = await t.mutation("mod:parentCombined" as any, {});
+      expect(res).toEqual({
+        childRows: ["seed"],
+        parentRes: {
+          beforeCount: 1,
+          afterLabels: ["seed", "from-parent"],
+        },
+      });
+      expect(seenOps).toContain("1.0/runUdf");
+      expect(seenOps).toContain("1.0/queryStream");
+      expect(seenOps).toContain("1.0/queryStreamNext");
+      expect(seenOps).toContain("1.0/insert");
+    } finally {
+      g.Convex = originalConvex;
+      t.dispose();
+    }
+  });
+
+  test("inactive descendant frame calling captured ancestor ctx while sibling holds parent lock rejects immediately without deadlocking", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+
+    let releaseSibling!: () => void;
+    let siblingStarted!: () => void;
+    let triggerDescendant!: () => void;
+    const siblingStartedPromise = new Promise<void>((resolve) => {
+      siblingStarted = resolve;
+    });
+    const siblingGate = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+    const triggerDescendantPromise = new Promise<void>((resolve) => {
+      triggerDescendant = resolve;
+    });
+
+    let parentCtx: any = null;
+    let descendantPromise!: Promise<unknown>;
+
+    const mod = {
+      firstChild: internalMutationGeneric({
+        args: {},
+        handler: async () => {
+          descendantPromise = (async () => {
+            await triggerDescendantPromise;
+            await parentCtx.db.insert("items", { label: "from-dead-child" });
+          })();
+        },
+      }),
+      blockingSibling: internalMutationGeneric({
+        args: {},
+        handler: async () => {
+          siblingStarted();
+          await siblingGate;
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/mod.js": async () => mod,
+    });
+    try {
+      await t.mutation(async (ctx) => {
+        parentCtx = ctx;
+        await ctx.runMutation("mod:firstChild" as any, {});
+        const siblingP = ctx.runMutation("mod:blockingSibling" as any, {});
+        await siblingStartedPromise;
+        triggerDescendant();
+        await expect(descendantPromise).rejects.toThrow(
+          /Cannot use parent transaction while a nested transaction is active/i,
+        );
+        releaseSibling();
+        await siblingP;
+      });
+    } finally {
+      triggerDescendant?.();
+      releaseSibling?.();
+      t.dispose();
+    }
+  });
+
+  test("failed deferred syscall cursor startup deletes queryId and cross-tx cursors are cleared on transaction end", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        await ctx.db.insert("items", { label: "row-1" });
+      });
+
+      const leakedId = await t.query(async () => {
+        const Convex = (globalThis as any).Convex;
+        const { queryId: badId } = JSON.parse(
+          Convex.syscall(
+            "1.0/queryStream",
+            JSON.stringify({
+              query: {
+                source: {
+                  type: "IndexRange",
+                  indexName: "items.missing_idx",
+                  range: [],
+                  order: "asc",
+                },
+                operators: [],
+              },
+            }),
+          ),
+        );
+        await expect(
+          Convex.asyncSyscall(
+            "1.0/queryStreamNext",
+            JSON.stringify({ queryId: badId }),
+          ),
+        ).rejects.toThrow(/index/i);
+        await expect(
+          Convex.asyncSyscall(
+            "1.0/queryStreamNext",
+            JSON.stringify({ queryId: badId }),
+          ),
+        ).rejects.toThrow(/Bad queryId/i);
+
+        const { queryId } = JSON.parse(
+          Convex.syscall(
+            "1.0/queryStream",
+            JSON.stringify({
+              query: {
+                source: {
+                  type: "FullTableScan",
+                  tableName: "items",
+                  order: "asc",
+                },
+                operators: [],
+              },
+            }),
+          ),
+        );
+        return queryId as number;
+      });
+
+      await t.query(async () => {
+        const Convex = (globalThis as any).Convex;
+        await expect(
+          Convex.asyncSyscall(
+            "1.0/queryStreamNext",
+            JSON.stringify({ queryId: leakedId }),
+          ),
+        ).rejects.toThrow(/Bad queryId/i);
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("FastQuery.collect() transitions cleanly to closed state when startQuery() throws on missing index", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.query(async (ctx) => {
+        const q = ctx.db.query("items").withIndex("does_not_exist" as any);
+        await expect(q.collect()).rejects.toThrow(/index/i);
+        await expect(q.collect()).rejects.toThrow(/query is closed/i);
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("eager capture of args, transactionLimits, action scheduler args, and storage sha256 options before any await", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string(), nested: v.object({ tag: v.string() }) }),
+    });
+    let releaseModuleLoad!: () => void;
+    const modGate = new Promise<void>((resolve) => {
+      releaseModuleLoad = resolve;
+    });
+
+    const slowMod = {
+      echoQuery: internalQueryGeneric({
+        args: { label: v.string(), nested: v.object({ tag: v.string() }) },
+        handler: async (_ctx, args) => args,
+      }),
+      writeItem: internalMutationGeneric({
+        args: { label: v.string(), nested: v.object({ tag: v.string() }) },
+        handler: async (ctx, args) => {
+          await ctx.db.insert("items", args);
+          return args;
+        },
+      }),
+      echoAction: internalActionGeneric({
+        args: { label: v.string(), nested: v.object({ tag: v.string() }) },
+        handler: async (_ctx, args) => args,
+      }),
+      scheduleAndMutate: internalActionGeneric({
+        args: {},
+        handler: async (ctx) => {
+          const schedArgs = { label: "act-sched", nested: { tag: "orig" } };
+          const p = ctx.scheduler.runAfter(
+            0,
+            "slow:writeItem" as any,
+            schedArgs,
+          );
+          schedArgs.label = "mutated";
+          schedArgs.nested.tag = "mutated";
+          await p;
+        },
+      }),
+    };
+
+    const t = convexTest({
+      schema,
+      transactionLimits: true,
+      modules: {
+        "./convex/_generated/api.js": async () => ({}),
+        "./convex/slow.js": async () => {
+          await modGate;
+          return slowMod;
+        },
+      },
+    });
+    try {
+      const qArgs = { label: "q-orig", nested: { tag: "q1" } };
+      const qP = t.query("slow:echoQuery" as any, qArgs);
+      qArgs.label = "q-mutated";
+      qArgs.nested.tag = "q2";
+
+      const mArgs = { label: "m-orig", nested: { tag: "m1" } };
+      const mP = t.mutation("slow:writeItem" as any, mArgs);
+      mArgs.label = "m-mutated";
+      mArgs.nested.tag = "m2";
+
+      const aArgs = { label: "a-orig", nested: { tag: "a1" } };
+      const aP = t.action("slow:echoAction" as any, aArgs);
+      aArgs.label = "a-mutated";
+      aArgs.nested.tag = "a2";
+
+      releaseModuleLoad();
+      expect(await qP).toEqual({ label: "q-orig", nested: { tag: "q1" } });
+      expect(await mP).toEqual({ label: "m-orig", nested: { tag: "m1" } });
+      expect(await aP).toEqual({ label: "a-orig", nested: { tag: "a1" } });
+
+      await t.action("slow:scheduleAndMutate" as any, {});
+      await t.drainScheduled();
+
+      const items = await t.query((ctx) => ctx.db.query("items").collect());
+      expect(items.map((d) => ({ label: d.label, tag: d.nested.tag }))).toEqual([
+        { label: "m-orig", tag: "m1" },
+        { label: "act-sched", tag: "orig" },
+      ]);
+
+      await expect(
+        t.mutation(async (ctx) => {
+          const limits = { documentsWritten: 0 };
+          const p = ctx.runMutation(
+            "slow:writeItem" as any,
+            { label: "lim", nested: { tag: "t" } },
+            { transactionLimits: limits },
+          );
+          limits.documentsWritten = 1000;
+          return await p;
+        }),
+      ).rejects.toThrow(/written|limit/i);
+
+      await expect(
+        t.run(async (ctx) => {
+          const opts: { sha256?: string } = { sha256: "wrong-hash-value" };
+          const storeP = ctx.storage.store(new Blob(["payload"]), opts);
+          delete opts.sha256;
+          return await storeP;
+        }),
+      ).rejects.toThrow(/Sha256 mismatch/i);
+    } finally {
+      releaseModuleLoad();
+      t.dispose();
+    }
+  });
+
+  test("t.mutation() and t.run() inside a read-only t.query() reject with a clear error", async () => {
+    const schema = defineSchema({
+      items: defineTable({ label: v.string() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.query(async () => {
+        await expect(
+          t.mutation(async (ctx) => {
+            await ctx.db.insert("items", { label: "should-fail" });
+          }),
+        ).rejects.toThrow(/read-only query transaction/i);
+
+        await expect(
+          t.run(async (ctx) => {
+            await ctx.db.insert("items", { label: "should-fail-run" });
+          }),
+        ).rejects.toThrow(/read-only query transaction/i);
+      });
+
+      expect(
+        await t.query((ctx) => ctx.db.query("items").collect()),
+      ).toEqual([]);
+    } finally {
+      t.dispose();
+    }
   });
 });

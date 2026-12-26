@@ -1,11 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
-import {
-  defineTestApp,
-  OccConflictError,
-  type TestConvexSim,
-} from "../src/index.js";
+import { defineTestApp, OccConflictError } from "../src/index.js";
 
 const schema = defineSchema({
   accounts: defineTable({
@@ -32,7 +28,7 @@ const app = defineTestApp({ schema });
 let orphanWroteResolve: (() => void) | null = null;
 let orphanReleaseResolve: (() => void) | null = null;
 
-const { api, internal, createTest: _createTest } = app.defineModules({
+const { api, internal, createTest } = app.defineModules({
   ops: {
     readAccountByName: app.query({
       args: { name: v.string() },
@@ -86,9 +82,6 @@ const { api, internal, createTest: _createTest } = app.defineModules({
     }),
   },
 });
-
-const createTest = (options?: Parameters<typeof _createTest>[0]) =>
-  _createTest(options) as TestConvexSim<typeof schema>;
 
 describe("deterministic OCC t.race()", () => {
   test("disjoint blind inserts into the same table both commit with distinct _id, _creationTime, and commitTs_B > commitTs_A", async () => {
@@ -595,6 +588,43 @@ describe("deterministic OCC t.race()", () => {
       orphanReleaseResolve?.();
       orphanWroteResolve = null;
       orphanReleaseResolve = null;
+      t.dispose();
+    }
+  });
+
+  test("t.race() detects OCC conflict on reads inside useStaleSnapshot: true nested query", async () => {
+    const t = createTest();
+    try {
+      const acctId = await t.run(async (ctx) =>
+        ctx.db.insert("accounts", { name: "stale-occ", balance: 100 }),
+      );
+
+      const res = await t.race([
+        async (ctx) => {
+          await ctx.db.patch(acctId, { balance: 200 });
+          return "writer-won";
+        },
+        async (ctx) => {
+          await ctx.db.insert("audit", { msg: "before-stale-read" });
+          const acct = await ctx.runQuery(
+            api.ops.readAccountByName,
+            { name: "stale-occ" },
+            { useStaleSnapshot: true },
+          );
+          await ctx.db.insert("audit", {
+            msg: `saw-${acct?.balance ?? "none"}`,
+          });
+          return acct?.balance ?? null;
+        },
+      ]);
+
+      expect(res.committed).toEqual([{ index: 0, result: "writer-won" }]);
+      expect(res.conflicts).toHaveLength(1);
+      expect(res.conflicts[0]!.index).toBe(1);
+      expect(res.conflicts[0]!.error).toBeInstanceOf(OccConflictError);
+      expect(res.conflicts[0]!.error.details.tableName).toBe("accounts");
+      expect(res.conflicts[0]!.error.details.indexName).toBe("by_name");
+    } finally {
       t.dispose();
     }
   });

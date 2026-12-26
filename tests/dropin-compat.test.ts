@@ -10,12 +10,14 @@ import {
 import { ConvexError, v } from "convex/values";
 import {
   convexTest,
+  defineTestApp,
   type ComponentRegistration,
   type TestConvex,
   type TestConvexForDataModel,
   type TestConvexSim,
   type TestConvexSimForDataModel,
 } from "../src/index.js";
+import { normalizeAndCloneConvexValue } from "../src/engine/values.js";
 import type {
   ComponentRegistration as StockComponentRegistration,
   TestConvex as StockTestConvex,
@@ -293,37 +295,75 @@ describe("drop-in compatibility: globalThis.Convex wrapper preservation and sysc
 });
 
 describe("drop-in compatibility: TypeScript declaration parity and structural assignability", () => {
-  test("TestConvex, TestConvexForDataModel, and ComponentRegistration are structurally compatible with stock convex-test", () => {
-    const checkStockToSim = (
+  test("TestConvex, TestConvexForDataModel, and ComponentRegistration unify with TestConvexSim and stay assignable to stock convex-test", () => {
+    const checkSimAndStockAssignability = (
+      simRoot: TestConvex<typeof schema>,
+      simAccessor: TestConvexForDataModel<any>,
       stockRoot: StockTestConvex<typeof schema>,
       stockAccessor: StockTestConvexForDataModel<any>,
       stockReg: StockComponentRegistration<any>,
     ) => {
-      const simRoot: TestConvex<typeof schema> = stockRoot;
-      const simAccessor: TestConvexForDataModel<any> = stockAccessor;
+      const fromConvexTest: ReturnType<typeof convexTest<typeof schema["tables"]>> =
+        simRoot;
+      const backToTestConvex: TestConvex<typeof schema> = fromConvexTest;
+      const asSimAlias: TestConvexSim<typeof schema> = simRoot;
+      const asStockRoot: StockTestConvex<typeof schema> = simRoot;
+      const asStockAccessor: StockTestConvexForDataModel<any> = simAccessor;
       const simReg: ComponentRegistration<any> = stockReg;
-      const backToStockRoot: StockTestConvex<typeof schema> = simRoot;
-      const backToStockAccessor: StockTestConvexForDataModel<any> = simAccessor;
-      const backToStockReg: StockComponentRegistration<any> = simReg;
-      return { backToStockRoot, backToStockAccessor, backToStockReg };
-    };
 
-    const checkSimRichChaining = (sim: TestConvexSim<typeof schema>) => {
-      const asStock: StockTestConvex<typeof schema> = sim;
-      const asSimBase: TestConvex<typeof schema> = sim;
-      const withId: TestConvexSimForDataModel<any> = sim.withIdentity({
+      // @ts-expect-error stock TestConvex lacks convex-sim extensions
+      const rejectStockToSimRoot: TestConvex<typeof schema> = stockRoot;
+      // @ts-expect-error stock TestConvexForDataModel lacks convex-sim extensions
+      const rejectStockToSimAccessor: TestConvexForDataModel<any> = stockAccessor;
+
+      const app = defineTestApp({ schema });
+      const { createTest } = app.defineModules({
+        items: {
+          add: app.mutation({
+            args: { name: v.string(), rank: v.number() },
+            handler: async (ctx, { name, rank }) => {
+              return await ctx.db.insert("items", { name, rank });
+            },
+          }),
+        },
+      });
+      const created: TestConvex<typeof schema> = createTest();
+      const createdAsConvexTest: ReturnType<
+        typeof convexTest<typeof schema["tables"]>
+      > = created;
+
+      const withId: TestConvexForDataModel<any> = created.withIdentity({
         subject: "u1",
       });
-      const withMeta: TestConvexSimForDataModel<any> = withId.withRequestMetadata({
+      const withIdAlias: TestConvexSimForDataModel<any> = withId;
+      const withMeta = withId.withRequestMetadata({
         ip: "127.0.0.1",
       });
       const snap = withMeta.snapshot();
-      const forked: TestConvexSim<typeof schema> = snap.fork();
-      return { asStock, asSimBase, forked };
+      const forked: TestConvex<typeof schema> = snap.fork();
+      const racePromise = withMeta.race([]);
+      const advancePromise = withMeta.advanceTime(0);
+      const profilePromise = withMeta.profile(async () => 1);
+      withMeta.dispose();
+
+      return {
+        backToTestConvex,
+        asSimAlias,
+        asStockRoot,
+        asStockAccessor,
+        simReg,
+        rejectStockToSimRoot,
+        rejectStockToSimAccessor,
+        createdAsConvexTest,
+        withIdAlias,
+        forked,
+        racePromise,
+        advancePromise,
+        profilePromise,
+      };
     };
 
-    expect(typeof checkStockToSim).toBe("function");
-    expect(typeof checkSimRichChaining).toBe("function");
+    expect(typeof checkSimAndStockAssignability).toBe("function");
   });
 });
 
@@ -347,5 +387,238 @@ describe("drop-in compatibility: TransactionMetricsTracker subpath export", () =
     } finally {
       t.dispose();
     }
+  });
+});
+
+describe("drop-in compatibility: runInComponent, nested error serialization, modules mutation, and unsupportedTypeError", () => {
+  test("t.runInComponent executes directly inside a registered component and respects withIdentity", async () => {
+    const compSchema = defineSchema({
+      counters: defineTable({
+        key: v.string(),
+        val: v.number(),
+        owner: v.optional(v.string()),
+      }),
+    });
+    const compModules = {
+      "./convex/_generated/api.js": async () => ({}),
+    };
+    const t = convexTest(schema, modules);
+    t.registerComponent("sub", compSchema, compModules);
+    try {
+      const id = await t
+        .withIdentity({ subject: "alice" })
+        .runInComponent("sub", async (ctx) => {
+          const identity = await ctx.auth.getUserIdentity();
+          return await ctx.db.insert("counters", {
+            key: "hits",
+            val: 7,
+            owner: identity?.subject,
+          });
+        });
+
+      const doc = await t.runInComponent("sub", async (ctx) =>
+        ctx.db.get("counters", id),
+      );
+      expect(doc).toMatchObject({ key: "hits", val: 7, owner: "alice" });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("nested ctx.runQuery / runMutation / runAction serialize custom Error subclasses to plain Error while preserving ConvexError.data", async () => {
+    class CustomDomainError extends Error {
+      code = "E_CUSTOM";
+      constructor(msg: string) {
+        super(msg);
+        this.name = "CustomDomainError";
+      }
+    }
+
+    const errApi = (anyApi as any).errs;
+    const errsModule = {
+      qCustom: queryGeneric({
+        args: {},
+        handler: async () => {
+          throw new CustomDomainError("query-boom");
+        },
+      }),
+      mCustom: mutationGeneric({
+        args: {},
+        handler: async () => {
+          throw new CustomDomainError("mutation-boom");
+        },
+      }),
+      aCustom: actionGeneric({
+        args: {},
+        handler: async () => {
+          throw new CustomDomainError("action-boom");
+        },
+      }),
+      qConvex: queryGeneric({
+        args: {},
+        handler: async () => {
+          throw new ConvexError({ kind: "nested-q", code: 400 });
+        },
+      }),
+      mConvex: mutationGeneric({
+        args: {},
+        handler: async () => {
+          throw new ConvexError({ kind: "nested-m", code: 409 });
+        },
+      }),
+      aConvex: actionGeneric({
+        args: {},
+        handler: async () => {
+          throw new ConvexError({ kind: "nested-a", code: 503 });
+        },
+      }),
+    };
+
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/errs.js": async () => errsModule,
+    });
+    try {
+      const inspectCaught = async (fn: () => Promise<unknown>) => {
+        try {
+          await fn();
+          return null;
+        } catch (err) {
+          return err;
+        }
+      };
+
+      const fromQuery = await t.query(async (ctx) => {
+        const custom = await inspectCaught(() =>
+          ctx.runQuery(errApi.qCustom, {}),
+        );
+        const convex = await inspectCaught(() =>
+          ctx.runQuery(errApi.qConvex, {}),
+        );
+        return {
+          customProtoIsError: Object.getPrototypeOf(custom) === Error.prototype,
+          customMsg: (custom as Error).message,
+          customCode: (custom as { code?: unknown }).code ?? null,
+          convexIsInstance: convex instanceof ConvexError,
+          convexData: (convex as ConvexError<any>).data,
+        };
+      });
+      expect(fromQuery).toEqual({
+        customProtoIsError: true,
+        customMsg: "query-boom",
+        customCode: null,
+        convexIsInstance: true,
+        convexData: { kind: "nested-q", code: 400 },
+      });
+
+      const fromMutation = await t.mutation(async (ctx) => {
+        const customQ = await inspectCaught(() =>
+          ctx.runQuery(errApi.qCustom, {}),
+        );
+        const customM = await inspectCaught(() =>
+          ctx.runMutation(errApi.mCustom, {}),
+        );
+        const convexM = await inspectCaught(() =>
+          ctx.runMutation(errApi.mConvex, {}),
+        );
+        return {
+          qProtoIsError: Object.getPrototypeOf(customQ) === Error.prototype,
+          mProtoIsError: Object.getPrototypeOf(customM) === Error.prototype,
+          mMsg: (customM as Error).message,
+          mCode: (customM as { code?: unknown }).code ?? null,
+          convexIsInstance: convexM instanceof ConvexError,
+          convexData: (convexM as ConvexError<any>).data,
+        };
+      });
+      expect(fromMutation).toEqual({
+        qProtoIsError: true,
+        mProtoIsError: true,
+        mMsg: "mutation-boom",
+        mCode: null,
+        convexIsInstance: true,
+        convexData: { kind: "nested-m", code: 409 },
+      });
+
+      const fromAction = await t.action(async (ctx) => {
+        const customQ = await inspectCaught(() =>
+          ctx.runQuery(errApi.qCustom, {}),
+        );
+        const customM = await inspectCaught(() =>
+          ctx.runMutation(errApi.mCustom, {}),
+        );
+        const customA = await inspectCaught(() =>
+          ctx.runAction(errApi.aCustom, {}),
+        );
+        const convexA = await inspectCaught(() =>
+          ctx.runAction(errApi.aConvex, {}),
+        );
+        return {
+          qProtoIsError: Object.getPrototypeOf(customQ) === Error.prototype,
+          mProtoIsError: Object.getPrototypeOf(customM) === Error.prototype,
+          aProtoIsError: Object.getPrototypeOf(customA) === Error.prototype,
+          aMsg: (customA as Error).message,
+          aCode: (customA as { code?: unknown }).code ?? null,
+          convexIsInstance: convexA instanceof ConvexError,
+          convexData: (convexA as ConvexError<any>).data,
+        };
+      });
+      expect(fromAction).toEqual({
+        qProtoIsError: true,
+        mProtoIsError: true,
+        aProtoIsError: true,
+        aMsg: "action-boom",
+        aCode: null,
+        convexIsInstance: true,
+        convexData: { kind: "nested-a", code: 503 },
+      });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("mutating a user-provided modules object is visible to the next convexTest() instance", async () => {
+    const dynModules: Record<string, () => Promise<any>> = {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/a.js": async () => ({
+        ping: queryGeneric({ args: {}, handler: async () => "a-v1" }),
+      }),
+    };
+
+    const t1 = convexTest(schema, dynModules);
+    try {
+      expect(await t1.query((anyApi as any).a.ping, {})).toBe("a-v1");
+    } finally {
+      t1.dispose();
+    }
+
+    dynModules["./convex/b.js"] = async () => ({
+      pong: queryGeneric({ args: {}, handler: async () => "b-added" }),
+    });
+    dynModules["./convex/a.js"] = async () => ({
+      ping: queryGeneric({ args: {}, handler: async () => "a-v2" }),
+    });
+
+    const t2 = convexTest(schema, dynModules);
+    try {
+      expect(await t2.query((anyApi as any).a.ping, {})).toBe("a-v2");
+      expect(await t2.query((anyApi as any).b.pong, {})).toBe("b-added");
+    } finally {
+      t2.dispose();
+    }
+  });
+
+  test("unsupportedTypeError formatting matches Convex SDK for Map, Set, Function, and Symbol", () => {
+    expect(() => normalizeAndCloneConvexValue(new Map(), "insert")).toThrow(
+      /^Map\[\] is not a supported Convex type\.$/,
+    );
+    expect(() => normalizeAndCloneConvexValue(new Set(), "insert")).toThrow(
+      /^Set\[\] is not a supported Convex type\.$/,
+    );
+    expect(() =>
+      normalizeAndCloneConvexValue(() => {}, "insert"),
+    ).toThrow(/^Function "\[Function\]" is not a supported Convex type\.$/);
+    expect(() =>
+      normalizeAndCloneConvexValue(Symbol("tok"), "insert"),
+    ).toThrow(/^Symbol "Symbol\(tok\)" is not a supported Convex type\.$/);
   });
 });

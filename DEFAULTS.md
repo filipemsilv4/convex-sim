@@ -64,7 +64,7 @@ Matches stock `convex-test@0.0.76`:
 ## 6. `vectorSearch` Validation
 
 - Undeclared vector indexes, empty vectors, and non-finite vector entries (`NaN`, `±Infinity`) are always rejected.
-- Non-empty finite float query vectors are accepted even when their length differs from the schema's declared `dimensions`, matching upstream `convex-test@0.0.76` conformance tests.
+- When a stored document's vector length differs from the query vector length, `vectorSearch` throws a dimension-mismatch error (`Expected a vector with dimensions <N>, received <M>.`) unless the query vector matches the schema's declared `dimensions` (in which case only the mismatched document is skipped). When stored documents and the query vector share the same length, matching upstream `convex-test@0.0.76` conformance tests continues to succeed.
 
 ---
 
@@ -86,10 +86,12 @@ In the cases below, stock `convex-test@0.0.76` diverges from real `convex-local-
 | **10** | Scheduled job `completedTime` field | Records `completedTime` only on `"failed"` jobs; omits it on `"success"` | Records `completedTime` on `"success"` and `"failed"` jobs (`"canceled"` jobs still omit it, unlike `convex-local-backend`) |
 | **11** | Jobs made due by `vi.setSystemTime(...)` | Can remain stranded when draining scheduled functions | Drains cleanly on `finishAllScheduledFunctions()` |
 | **12** | Long-delay timers (`> 2^31 - 1` ms / ~24.8 days) | Overflows Node/JS 32-bit `setTimeout` delay and fires immediately | Stays pending via timer chunking until the scheduled timestamp is actually reached |
+| **13** | Own `"__proto__"` keys on documents and objects | Mutates object prototypes or drops own `"__proto__"` fields during serialization | Preserves own `"__proto__"` properties safely via `Object.defineProperty` without prototype pollution |
+| **14** | `endCursor` pagination when the row at `endCursor` is deleted | Sets `isDone: true` and `continueCursor: "_end_cursor"` even when later rows exist | Preserves `isDone: false` and `continueCursor: endCursor` (matching `convex-local-backend`) |
 
 ---
 
 ## 8. Search & Vector Scoring Baselines
 
 - **Full-text search (`withSearchIndex`):** Validates declared index names and `filterFields`, enforces Convex search limits, and performs deterministic token matching/scoring in memory. It does not embed Tantivy, so exact BM25 tie-breaking scores may differ from production.
-- **Vector search (`ctx.vectorSearch`):** Validates declared index names and filter expressions and computes deterministic `Float32` cosine similarity in memory. It does not run an approximate nearest-neighbor index.
+- **Vector search (`ctx.vectorSearch`):** Validates declared index names and vector dimensions (not `filterFields`) and computes deterministic `Float32` cosine similarity in memory. It does not run an approximate nearest-neighbor index.

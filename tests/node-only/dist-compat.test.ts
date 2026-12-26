@@ -33,60 +33,102 @@ const modules = {
 };
 
 describe("built dist compatibility", () => {
-  test("built dist/index.d.ts typechecks with 0 errors under strict ES2022+DOM and skipLibCheck: false", () => {
+  test("built dist/index.d.ts typechecks with 0 errors under strict Bundler and NodeNext with skipLibCheck: false", () => {
     const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
     const distDtsPath = join(repoRoot, "dist", "index.d.ts");
     expect(existsSync(distDtsPath)).toBe(true);
 
     const consumerFile = join(repoRoot, "__dts_consumer_check__.ts");
     const consumerSource = [
-      `import { convexTest, type TestConvex, type TestConvexSim, type ComponentRegistration } from "./dist/index.js";`,
+      `import { convexTest, defineTestApp, type TestConvex, type TestConvexSim, type ComponentRegistration } from "./dist/index.js";`,
+      `import type { ComponentRegistration as StockComponentRegistration, TestConvex as StockTestConvex } from "convex-test";`,
       `import { defineSchema, defineTable } from "convex/server";`,
       `import { v } from "convex/values";`,
       `const s = defineSchema({ items: defineTable({ name: v.string() }) });`,
-      `export async function check() {`,
-      `  const t: TestConvexSim<typeof s> = convexTest(s, {});`,
-      `  const base: TestConvex<typeof s> = t;`,
-      `  const snap = t.withIdentity({ subject: "a" }).withRequestMetadata({ ip: "1.1.1.1" }).snapshot();`,
-      `  const forked = snap.fork();`,
-      `  const reg: ComponentRegistration<unknown> = (_t, _name) => {};`,
+      `export async function check(stockReg: StockComponentRegistration<unknown>) {`,
+      `  const t: TestConvex<typeof s> = convexTest(s, {});`,
+      `  const ret: ReturnType<typeof convexTest<typeof s["tables"]>> = t;`,
+      `  const back: TestConvex<typeof s> = ret;`,
+      `  const alias: TestConvexSim<typeof s> = t;`,
+      `  const asStock: StockTestConvex<typeof s> = t;`,
+      `  const app = defineTestApp({ schema: s });`,
+      `  const def = app.defineModules({`,
+      `    items: {`,
+      `      add: app.mutation({`,
+      `        args: { name: v.string() },`,
+      `        handler: async (ctx, { name }) => ctx.db.insert("items", { name }),`,
+      `      }),`,
+      `    },`,
+      `  });`,
+      `  const appTest: TestConvex<typeof s> = def.createTest();`,
+      `  const snap = appTest.withIdentity({ subject: "a" }).withRequestMetadata({ ip: "1.1.1.1" }).snapshot();`,
+      `  const forked: TestConvex<typeof s> = snap.fork();`,
+      `  const reg: ComponentRegistration<unknown> = stockReg;`,
+      `  const regInline: ComponentRegistration<unknown> = (_t, _name) => {};`,
       `  forked.dispose();`,
-      `  return { base, reg };`,
+      `  return { back, alias, asStock, reg, regInline };`,
       `}`,
     ].join("\n");
 
-    const options: ts.CompilerOptions = {
-      noEmit: true,
-      strict: true,
-      skipLibCheck: false,
-      types: [],
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
-    };
+    const configs: Array<{
+      label: string;
+      module: ts.ModuleKind;
+      moduleResolution: ts.ModuleResolutionKind;
+    }> = [
+      {
+        label: "bundler",
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+      {
+        label: "nodenext",
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      },
+    ];
 
-    const host = ts.createCompilerHost(options);
-    const origGetSourceFile = host.getSourceFile.bind(host);
-    const origFileExists = host.fileExists.bind(host);
-    const origReadFile = host.readFile.bind(host);
-    host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
-      if (resolve(fileName) === consumerFile) {
-        return ts.createSourceFile(fileName, consumerSource, languageVersion);
-      }
-      return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
-    };
-    host.fileExists = (fileName) =>
-      resolve(fileName) === consumerFile ? true : origFileExists(fileName);
-    host.readFile = (fileName) =>
-      resolve(fileName) === consumerFile ? consumerSource : origReadFile(fileName);
+    for (const cfg of configs) {
+      const options: ts.CompilerOptions = {
+        noEmit: true,
+        strict: true,
+        skipLibCheck: false,
+        types: [],
+        target: ts.ScriptTarget.ES2022,
+        module: cfg.module,
+        moduleResolution: cfg.moduleResolution,
+        lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
+      };
 
-    const program = ts.createProgram([consumerFile], options, host);
-    const diagnostics = ts.getPreEmitDiagnostics(program);
-    const formatted = diagnostics.map((d) =>
-      ts.flattenDiagnosticMessageText(d.messageText, "\n"),
-    );
-    expect(formatted).toEqual([]);
+      const host = ts.createCompilerHost(options);
+      const origGetSourceFile = host.getSourceFile.bind(host);
+      const origFileExists = host.fileExists.bind(host);
+      const origReadFile = host.readFile.bind(host);
+      host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+        if (resolve(fileName) === consumerFile) {
+          return ts.createSourceFile(fileName, consumerSource, languageVersion);
+        }
+        return origGetSourceFile(
+          fileName,
+          languageVersion,
+          onError,
+          shouldCreate,
+        );
+      };
+      host.fileExists = (fileName) =>
+        resolve(fileName) === consumerFile ? true : origFileExists(fileName);
+      host.readFile = (fileName) =>
+        resolve(fileName) === consumerFile
+          ? consumerSource
+          : origReadFile(fileName);
+
+      const program = ts.createProgram([consumerFile], options, host);
+      const diagnostics = ts.getPreEmitDiagnostics(program);
+      const formatted = diagnostics.map(
+        (d) =>
+          `[${cfg.label}] ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`,
+      );
+      expect(formatted).toEqual([]);
+    }
   });
 
   test("built dist/index.js and dist/transactionMetrics.js share identical TransactionMetricsTracker class", async () => {

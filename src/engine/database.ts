@@ -672,8 +672,12 @@ export class PersistentDatabase {
 
   private _txStack: TxFrame[] = [];
   private _nextQueryId = 1;
-  private _queryResults: Map<number, QueryStreamCursor> = new Map();
+  private _queryResults: Map<
+    number,
+    QueryStreamCursor | (() => QueryStreamCursor)
+  > = new Map();
   private _occReadIntervals: OccReadInterval[] = [];
+  private _occRecording = false;
 
   constructor(
     schema: SchemaDefinition<GenericSchema, boolean> | null = null,
@@ -701,8 +705,12 @@ export class PersistentDatabase {
   }
 
   private _isRecordingOcc(): boolean {
-    const len = this._txStack.length;
-    return len > 0 && this._txStack[len - 1]!.recordOcc;
+    return this._occRecording;
+  }
+
+  clearOccState(): void {
+    this._occRecording = false;
+    this._occReadIntervals = [];
   }
 
   startTransaction(recordOcc = false): void {
@@ -710,12 +718,20 @@ export class PersistentDatabase {
     if (parent === undefined) {
       if (recordOcc) {
         this._occReadIntervals = [];
+        this._occRecording = true;
       }
-      this._txStack.push({ layer: null, recordOcc });
-    } else {
       this._txStack.push({
         layer: null,
-        recordOcc: recordOcc || parent.recordOcc,
+        recordOcc: recordOcc || this._occRecording,
+      });
+    } else {
+      const rec = recordOcc || parent.recordOcc || this._occRecording;
+      if (rec) {
+        this._occRecording = true;
+      }
+      this._txStack.push({
+        layer: null,
+        recordOcc: rec,
       });
     }
   }
@@ -805,6 +821,9 @@ export class PersistentDatabase {
     const frame = this._txStack.pop();
     if (frame === undefined) {
       throw new Error("Transaction already committed or rolled back");
+    }
+    if (this._txStack.length === 0) {
+      this._occRecording = false;
     }
     const layer = frame.layer;
     if (layer === null) {
@@ -1067,12 +1086,18 @@ export class PersistentDatabase {
       throw new Error("Transaction already committed or rolled back");
     }
     this._txStack.pop();
+    if (this._txStack.length === 0) {
+      this._occRecording = false;
+    }
   }
 
   extractAndRollbackTopLayer(): OccWriteDelta {
     const frame = this._txStack.pop();
     if (frame === undefined) {
       throw new Error("Transaction already committed or rolled back");
+    }
+    if (this._txStack.length === 0) {
+      this._occRecording = false;
     }
     const layer = frame.layer;
     if (layer === null) {
@@ -1130,6 +1155,8 @@ export class PersistentDatabase {
 
   restoreWrites(stashed: TxFrame[]): void {
     this._txStack = stashed;
+    this._occRecording =
+      stashed.length > 0 && stashed[stashed.length - 1]!.recordOcc;
   }
 
   private _validateId(
@@ -2587,22 +2614,26 @@ export class PersistentDatabase {
     }
   }
 
-  startQuery(
-    query: QuerySpec,
-    profileOut?: QueryProfileEntry[],
-    onRead?: (doc: StoredDocument, size: number) => void,
-  ): number {
+  startQuery(open: () => QueryStreamCursor): number {
     const id = this._nextQueryId;
     this._nextQueryId += 1;
-    const cursor = this.openQueryStream(query, profileOut, onRead);
-    this._queryResults.set(id, cursor);
+    this._queryResults.set(id, open);
     return id;
   }
 
   queryNext(queryId: number): { value: StoredDocument | null; done: boolean } {
-    const cursor = this._queryResults.get(queryId);
+    let cursor = this._queryResults.get(queryId);
     if (cursor === undefined) {
       throw new Error("Bad queryId");
+    }
+    if (typeof cursor === "function") {
+      try {
+        cursor = cursor();
+      } catch (err) {
+        this._queryResults.delete(queryId);
+        throw err;
+      }
+      this._queryResults.set(queryId, cursor);
     }
     const res = cursor.next();
     this._lastReadSize = cursor.lastDocSize;
@@ -2612,9 +2643,23 @@ export class PersistentDatabase {
   queryCleanup(queryId: number): void {
     const cursor = this._queryResults.get(queryId);
     if (cursor !== undefined) {
-      cursor.close();
+      if (typeof cursor !== "function") {
+        cursor.close();
+      }
       this._queryResults.delete(queryId);
     }
+  }
+
+  clearQueryResults(): void {
+    if (this._queryResults.size === 0) {
+      return;
+    }
+    for (const cursor of this._queryResults.values()) {
+      if (typeof cursor !== "function") {
+        cursor.close();
+      }
+    }
+    this._queryResults.clear();
   }
 
   count(query: QuerySpec, profileOut?: QueryProfileEntry[]): number {
@@ -2908,7 +2953,9 @@ export class PersistentDatabase {
       sourceStream.close();
     }
 
-    if (needContinueCursor && scannedKeys.length > 0) {
+    if (hasEndBoundary) {
+      continueCursor = endCursor!;
+    } else if (needContinueCursor && scannedKeys.length > 0) {
       continueCursor = encodeCursorFromKey(scannedKeys[scannedKeys.length - 1]!);
     }
 
@@ -2917,7 +2964,12 @@ export class PersistentDatabase {
     }
 
     const occBoundKey = occEndKey ?? lastScannedKey;
-    if (occInterval !== null && !isDone && occBoundKey !== null) {
+    if (
+      occInterval !== null &&
+      !isDone &&
+      !hasEndBoundary &&
+      occBoundKey !== null
+    ) {
       const bound: BTreeBound<IndexKeyTuple> = {
         key: occBoundKey,
         inclusive: true,
@@ -3038,10 +3090,8 @@ export class PersistentDatabase {
     this._nextDocIds = new Map(state.nextDocIds);
     this._lastCreationTime = state.lastCreationTime;
     this._txStack = [];
-    for (const cursor of this._queryResults.values()) {
-      cursor.close();
-    }
-    this._queryResults.clear();
+    this.clearQueryResults();
+    this._occRecording = false;
     this._occReadIntervals = [];
   }
 

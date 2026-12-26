@@ -20,6 +20,13 @@ const schema = defineSchema({
     searchField: "title",
     filterFields: ["category"],
   }),
+  vectors: defineTable({
+    label: v.string(),
+    embedding: v.array(v.number()),
+  }).vectorIndex("by_embedding", {
+    vectorField: "embedding",
+    dimensions: 4,
+  }),
   logs: defineTable({
     msg: v.string(),
   }),
@@ -449,6 +456,83 @@ describe("fidelity matrix: 7 stock convex-test@0.0.76 bugs fixed in convex-sim",
     } finally {
       sim.dispose();
       errSpy.mockRestore();
+    }
+  });
+
+  test("8. vectorSearch rejects wrong-dimension query vector against stored docs while skipping mismatched docs when query matches schema dimensions", async () => {
+    const sim = simTest(schema, makeModules(() => {}));
+    try {
+      await sim.run(async (ctx) => {
+        await ctx.db.insert("vectors", {
+          label: "dim4",
+          embedding: [1, 0, 0, 0],
+        });
+        await ctx.db.insert("vectors", {
+          label: "dim2-bad",
+          embedding: [1, 0],
+        });
+      });
+
+      const validHits = await sim.action(async (ctx) =>
+        ctx.vectorSearch("vectors", "by_embedding", {
+          vector: [1, 0, 0, 0],
+          limit: 5,
+        }),
+      );
+      expect(validHits).toHaveLength(1);
+
+      await expect(
+        sim.action(async (ctx) =>
+          ctx.vectorSearch("vectors", "by_embedding", {
+            vector: [1, 0, 0],
+            limit: 5,
+          }),
+        ),
+      ).rejects.toThrow(/Expected a vector with dimensions 4, received 3\./);
+    } finally {
+      sim.dispose();
+    }
+  });
+
+  test("9. endCursor pagination preserves isDone: false and continueCursor: endCursor when last row before endCursor is deleted", async () => {
+    const sim = simTest(schema, makeModules(() => {}));
+    try {
+      const ids = await sim.run(async (ctx) => {
+        const id1 = await ctx.db.insert("nums", { x: 1 });
+        const id2 = await ctx.db.insert("nums", { x: 2 });
+        const id3 = await ctx.db.insert("nums", { x: 3 });
+        return { id1, id2, id3 };
+      });
+
+      const initialPage = await sim.query(async (ctx) =>
+        ctx.db.query("nums").paginate({ cursor: null, numItems: 2 }),
+      );
+      expect(initialPage.page.map((d) => d.x)).toEqual([1, 2]);
+      expect(initialPage.isDone).toBe(false);
+      const endCursor = initialPage.continueCursor;
+
+      await sim.run(async (ctx) => {
+        await ctx.db.delete(ids.id2);
+      });
+
+      const refreshedPage = await sim.query(async (ctx) =>
+        ctx.db
+          .query("nums")
+          .paginate({ cursor: null, endCursor, numItems: 2 }),
+      );
+      expect(refreshedPage.page.map((d) => d.x)).toEqual([1]);
+      expect(refreshedPage.isDone).toBe(false);
+      expect(refreshedPage.continueCursor).toBe(endCursor);
+
+      const nextPage = await sim.query(async (ctx) =>
+        ctx.db
+          .query("nums")
+          .paginate({ cursor: refreshedPage.continueCursor, numItems: 2 }),
+      );
+      expect(nextPage.page.map((d) => d.x)).toEqual([3]);
+      expect(nextPage.isDone).toBe(true);
+    } finally {
+      sim.dispose();
     }
   });
 });

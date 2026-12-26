@@ -415,8 +415,16 @@ export function evaluateVectorSearch(
     }
 
     const rawVec = evaluateFieldPath(vectorField, doc);
-    if (!rawIsArray(rawVec) || rawVec.length !== queryVec.length) {
+    if (!rawIsArray(rawVec)) {
       continue;
+    }
+    if (rawVec.length !== queryVec.length) {
+      if (queryVec.length === vectorIndex.dimensions) {
+        continue;
+      }
+      throw new Error(
+        `Expected a vector with dimensions ${vectorIndex.dimensions}, received ${queryVec.length}.`,
+      );
     }
 
     const score = cosineSimilarityFloat32(queryVec, queryNorm, rawVec);

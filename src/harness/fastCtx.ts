@@ -50,6 +50,7 @@ import type {
 import type {
   DocumentId,
   IndexRangeBound,
+  NormalizeMode,
   QueryOperatorSpec,
   QueryProfileEntry,
   QuerySpec,
@@ -61,6 +62,7 @@ import type {
 import {
   commitTsPlaceholderSingleton,
   isSimpleObject,
+  normalizeAndCloneConvexValue,
   setOwnProp,
   tableNameFromId,
 } from "../engine/values.js";
@@ -793,13 +795,23 @@ export interface FastRuntimeHooks {
     layer?: TransactionLayer,
   ): void;
   assertActiveLayer(layer?: TransactionLayer): void;
+  assertUsableLayer(layer?: TransactionLayer): TransactionLayer | undefined;
+  acquireLayerTurn(layer?: TransactionLayer): Promise<() => void>;
+  runInLayer<T>(
+    layer: TransactionLayer | undefined,
+    op: () => T,
+  ): T | Promise<T>;
   getActiveLayerForCurrentFrame(): TransactionLayer | null;
   getMetricsTracker(): TransactionMetricsTracker | null;
   getFilesRead(): Set<string>;
   getTxTime(): number;
   getSnapshotTs(): bigint;
   getProfileOut(): QueryProfileEntry[] | undefined;
-  runInComponent<T>(componentPath: string, fn: () => Promise<T>): Promise<T>;
+  runInComponent<T>(
+    componentPath: string,
+    fn: (ctx: any) => Promise<T>,
+    fromTopLevel?: boolean,
+  ): Promise<T>;
   queryFromPath(
     functionPath: FunctionPath,
     args: any,
@@ -978,18 +990,25 @@ class FastQueryInitializer {
   }
 
   async count(): Promise<number> {
-    this._access.hooks.assertActiveLayer(this._access.layer);
-    return this._access.db.count(
-      {
-        source: {
-          type: "FullTableScan",
-          tableName: this.tableName,
-          order: "asc",
+    const { hooks, layer } = this._access;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      return this._access.db.count(
+        {
+          source: {
+            type: "FullTableScan",
+            tableName: this.tableName,
+            order: "asc",
+          },
+          operators: [],
         },
-        operators: [],
-      },
-      this._access.hooks.getProfileOut(),
-    );
+        hooks.getProfileOut(),
+      );
+    } finally {
+      release?.();
+    }
   }
 
   filter(predicate: (q: typeof fastFilterBuilder) => unknown): FastQuery {
@@ -1027,6 +1046,7 @@ class FastQueryInitializer {
 
 type FastQueryState =
   | { type: "preparing"; query: QuerySpec }
+  | { type: "iterating"; query: QuerySpec }
   | { type: "executing"; cursor: QueryStreamCursor }
   | { type: "closed" }
   | { type: "consumed" };
@@ -1116,23 +1136,41 @@ class FastQuery {
   }
 
   [Symbol.asyncIterator](): FastQuery {
-    this.startQuery();
+    if (this.state.type === "closed" || this.state.type === "consumed") {
+      throwClosedError(this.state.type);
+    }
+    if (this.state.type !== "preparing") {
+      throw new Error("Iteration can only begin on a query once.");
+    }
+    this.state = { type: "iterating", query: this.state.query };
     return this;
   }
 
   async next(): Promise<{ value: StoredDocument | null; done: boolean }> {
-    if (this.state.type === "closed" || this.state.type === "consumed") {
-      throwClosedError(this.state.type);
+    const initial = this.state;
+    if (initial.type === "closed" || initial.type === "consumed") {
+      throwClosedError(initial.type);
     }
-    this._access.hooks.assertActiveLayer(this._access.layer);
-    const cursor =
-      this.state.type === "preparing" ? this.startQuery() : this.state.cursor;
-    const { value, done } = cursor.next();
-    if (done) {
-      this.closeQuery();
-      return { value: null, done: true };
+    const { hooks, layer } = this._access;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      const current = this.state;
+      if (current.type === "closed" || current.type === "consumed") {
+        throwClosedError(current.type);
+      }
+      const cursor =
+        current.type === "executing" ? current.cursor : this.startQuery();
+      const { value, done } = cursor.next();
+      if (done) {
+        this.closeQuery();
+        return { value: null, done: true };
+      }
+      return { value, done: false };
+    } finally {
+      release?.();
     }
-    return { value, done: false };
   }
 
   return(): Promise<{ done: true; value: undefined }> {
@@ -1150,29 +1188,53 @@ class FastQuery {
         `\`options.numItems\` must be a positive number. Received \`${paginationOpts?.numItems}\`.`,
       );
     }
-    this._access.hooks.assertActiveLayer(this._access.layer);
     const query = this.takeQuery();
-    enforcePaginationLimit(this._access.execCtx.pagination);
-    const tracker = this._access.hooks.getMetricsTracker();
-    tracker?.trackIndexRange();
-    return this._access.db.paginate(
-      {
-        query,
-        cursor: paginationOpts.cursor,
-        endCursor: paginationOpts.endCursor ?? null,
-        pageSize: paginationOpts.numItems,
-        maximumRowsRead: paginationOpts.maximumRowsRead ?? null,
-        maximumBytesRead: paginationOpts.maximumBytesRead ?? null,
-        onRead: makeReadTrackerCallback(tracker),
-      },
-      this._access.hooks.getProfileOut(),
-    );
+    const cursorOpt = paginationOpts.cursor;
+    const endCursorOpt = paginationOpts.endCursor ?? null;
+    const pageSizeOpt = paginationOpts.numItems;
+    const maximumRowsReadOpt = paginationOpts.maximumRowsRead ?? null;
+    const maximumBytesReadOpt = paginationOpts.maximumBytesRead ?? null;
+    const { hooks, layer } = this._access;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      enforcePaginationLimit(this._access.execCtx.pagination);
+      const tracker = hooks.getMetricsTracker();
+      tracker?.trackIndexRange();
+      return this._access.db.paginate(
+        {
+          query,
+          cursor: cursorOpt,
+          endCursor: endCursorOpt,
+          pageSize: pageSizeOpt,
+          maximumRowsRead: maximumRowsReadOpt,
+          maximumBytesRead: maximumBytesReadOpt,
+          onRead: makeReadTrackerCallback(tracker),
+        },
+        hooks.getProfileOut(),
+      );
+    } finally {
+      release?.();
+    }
   }
 
   async collect(): Promise<StoredDocument[]> {
-    const cursor = this.startQuery();
-    const out: StoredDocument[] = [];
+    if (this.state.type === "preparing") {
+      this.state = { type: "iterating", query: this.state.query };
+    } else if (this.state.type === "closed" || this.state.type === "consumed") {
+      throwClosedError(this.state.type);
+    } else {
+      throw new Error("Iteration can only begin on a query once.");
+    }
+    const { hooks, layer } = this._access;
+    let release: (() => void) | null = null;
     try {
+      release = layer.lock.held
+        ? await hooks.acquireLayerTurn(layer)
+        : (hooks.assertActiveLayer(layer), null);
+      const cursor = this.startQuery();
+      const out: StoredDocument[] = [];
       while (true) {
         const { value, done } = cursor.next();
         if (done) break;
@@ -1183,6 +1245,7 @@ class FastQuery {
       return out;
     } finally {
       this.closeQuery();
+      release?.();
     }
   }
 
@@ -1193,27 +1256,41 @@ class FastQuery {
   }
 
   async first(): Promise<StoredDocument | null> {
-    this._access.hooks.assertActiveLayer(this._access.layer);
     const query = this.takeQuery();
-    const tracker = this._access.hooks.getMetricsTracker();
-    tracker?.trackIndexRange();
-    return this._access.db.first(
-      query,
-      this._access.hooks.getProfileOut(),
-      makeReadTrackerCallback(tracker),
-    );
+    const { hooks, layer } = this._access;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      const tracker = hooks.getMetricsTracker();
+      tracker?.trackIndexRange();
+      return this._access.db.first(
+        query,
+        hooks.getProfileOut(),
+        makeReadTrackerCallback(tracker),
+      );
+    } finally {
+      release?.();
+    }
   }
 
   async unique(): Promise<StoredDocument | null> {
-    this._access.hooks.assertActiveLayer(this._access.layer);
     const query = this.takeQuery();
-    const tracker = this._access.hooks.getMetricsTracker();
-    tracker?.trackIndexRange();
-    return this._access.db.unique(
-      query,
-      this._access.hooks.getProfileOut(),
-      makeReadTrackerCallback(tracker),
-    );
+    const { hooks, layer } = this._access;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      const tracker = hooks.getMetricsTracker();
+      tracker?.trackIndexRange();
+      return this._access.db.unique(
+        query,
+        hooks.getProfileOut(),
+        makeReadTrackerCallback(tracker),
+      );
+    } finally {
+      release?.();
+    }
   }
 }
 
@@ -1230,17 +1307,23 @@ function createFastDbReader(access: QueryAccess) {
         `Invalid argument \`id\` for \`db.get\`, expected string but got '${typeof id}': ${String(id)}`,
       );
     }
-    hooks.assertActiveLayer(layer);
-    const tracker = hooks.getMetricsTracker();
-    tracker?.trackIndexRange();
-    const doc = db.get(table, id);
-    const bytes = doc !== null ? db.lastReadSize : 0;
-    recordGetProfile(hooks.getProfileOut(), db, table, id, doc, bytes);
-    if (doc !== null) {
-      tracker?.trackRead(bytes);
-      return doc;
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      const tracker = hooks.getMetricsTracker();
+      tracker?.trackIndexRange();
+      const doc = db.get(table, id);
+      const bytes = doc !== null ? db.lastReadSize : 0;
+      recordGetProfile(hooks.getProfileOut(), db, table, id, doc, bytes);
+      if (doc !== null) {
+        tracker?.trackRead(bytes);
+        return doc;
+      }
+      return null;
+    } finally {
+      release?.();
     }
-    return null;
   }
 
   function makeTableReader(tableName: string, isSystem: boolean) {
@@ -1289,6 +1372,16 @@ function createFastDbReader(access: QueryAccess) {
   };
 }
 
+function captureIfQueued(
+  value: unknown,
+  mode: NormalizeMode,
+): unknown {
+  if (!isSimpleObject(value)) {
+    return value;
+  }
+  return normalizeAndCloneConvexValue(value, mode);
+}
+
 function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
   const { db, hooks, layer } = access;
   const reader = createFastDbReader(access);
@@ -1302,16 +1395,28 @@ function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
     }
     validateArg(tableName, 1, "insert", "table");
     validateArg(value, 2, "insert", "value");
-    hooks.assertActiveLayer(layer);
-    hooks.ensureComponentWritable(db, layer);
-    const id = db.insert(
-      tableName,
-      value as Record<string, Value>,
-      hooks.getTxTime(),
-      convexGlobal.sharedCounters,
-    );
-    hooks.getMetricsTracker()?.trackWrite(db.lastWriteSize);
-    return id;
+    let captured = value;
+    let release: (() => void) | null = null;
+    if (layer.lock.held) {
+      hooks.assertUsableLayer(layer);
+      captured = captureIfQueued(value, "insert");
+      release = await hooks.acquireLayerTurn(layer);
+    } else {
+      hooks.assertActiveLayer(layer);
+    }
+    try {
+      hooks.ensureComponentWritable(db, layer);
+      const id = db.insert(
+        tableName,
+        captured as Record<string, Value>,
+        hooks.getTxTime(),
+        convexGlobal.sharedCounters,
+      );
+      hooks.getMetricsTracker()?.trackWrite(db.lastWriteSize);
+      return id;
+    } finally {
+      release?.();
+    }
   }
 
   async function mutateExistingDoc(
@@ -1322,20 +1427,36 @@ function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
   ): Promise<void> {
     validateArg(id, 1, kind, "id");
     validateArg(value, 2, kind, "value");
-    hooks.assertActiveLayer(layer);
-    trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
-    if (typeof value !== "object" || value === null) {
-      throw new Error(
-        `Invalid argument \`value\` in \`db.${kind}\`, expected object but got '${typeof value}': ${String(value)}`,
-      );
-    }
-    hooks.ensureComponentWritable(db, layer);
-    if (kind === "patch") {
-      db.patch(table, id as string, value as Record<string, Value | undefined>);
+    let captured = value;
+    let release: (() => void) | null = null;
+    if (layer.lock.held) {
+      hooks.assertUsableLayer(layer);
+      captured = captureIfQueued(value, kind);
+      release = await hooks.acquireLayerTurn(layer);
     } else {
-      db.replace(table, id as string, value as Record<string, Value>);
+      hooks.assertActiveLayer(layer);
     }
-    hooks.getMetricsTracker()?.trackWrite(db.lastWriteSize);
+    try {
+      trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
+      if (typeof captured !== "object" || captured === null) {
+        throw new Error(
+          `Invalid argument \`value\` in \`db.${kind}\`, expected object but got '${typeof captured}': ${String(captured)}`,
+        );
+      }
+      hooks.ensureComponentWritable(db, layer);
+      if (kind === "patch") {
+        db.patch(
+          table,
+          id as string,
+          captured as Record<string, Value | undefined>,
+        );
+      } else {
+        db.replace(table, id as string, captured as Record<string, Value>);
+      }
+      hooks.getMetricsTracker()?.trackWrite(db.lastWriteSize);
+    } finally {
+      release?.();
+    }
   }
 
   async function deleteDoc(
@@ -1343,11 +1464,17 @@ function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
     id: unknown,
   ): Promise<void> {
     validateArg(id, 1, "delete", "id");
-    hooks.assertActiveLayer(layer);
-    trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
-    hooks.ensureComponentWritable(db, layer);
-    db.delete(table, id as string);
-    hooks.getMetricsTracker()?.trackWrite(0);
+    const release = layer.lock.held
+      ? await hooks.acquireLayerTurn(layer)
+      : (hooks.assertActiveLayer(layer), null);
+    try {
+      trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
+      hooks.ensureComponentWritable(db, layer);
+      db.delete(table, id as string);
+      hooks.getMetricsTracker()?.trackWrite(0);
+    } finally {
+      release?.();
+    }
   }
 
   return {
@@ -1457,37 +1584,37 @@ async function storeBlobInActiveTx(
       "store() expects a Blob. If you are trying to store a Request, `await request.blob()` will give you the correct input.",
     );
   }
+  const expectedSha256 = options?.sha256;
   if (layer !== undefined) {
-    hooks.assertActiveLayer(layer);
+    hooks.assertUsableLayer(layer);
   }
   const arrayBuffer = await blob.arrayBuffer();
   const sha256 = await sha256Base64(arrayBuffer);
-  if (options?.sha256 != null && options.sha256 !== sha256) {
+  if (expectedSha256 != null && expectedSha256 !== sha256) {
     throw new Error(
-      `Sha256 mismatch. Expected: ${options.sha256} Actual: ${sha256}`,
+      `Sha256 mismatch. Expected: ${expectedSha256} Actual: ${sha256}`,
     );
   }
-  if (layer !== undefined) {
-    hooks.assertActiveLayer(layer);
-  }
-  if (trackFileMetrics) {
-    hooks.getMetricsTracker()?.trackFileWrite(arrayBuffer.byteLength);
-  }
-  const type = blob.type || undefined;
-  const storedBlob = new Blob([arrayBuffer], { type });
-  hooks.ensureComponentWritable(db, layer);
-  const storageId = db.insert(
-    "_storage",
-    {
-      size: arrayBuffer.byteLength,
-      sha256,
-      ...(type !== undefined ? { contentType: type } : {}),
-    },
-    hooks.getTxTime(),
-    convexGlobal.sharedCounters,
-  );
-  db.storeFile(storageId, storedBlob);
-  return storageId;
+  return await hooks.runInLayer(layer, () => {
+    if (trackFileMetrics) {
+      hooks.getMetricsTracker()?.trackFileWrite(arrayBuffer.byteLength);
+    }
+    const type = blob.type || undefined;
+    const storedBlob = new Blob([arrayBuffer], { type });
+    hooks.ensureComponentWritable(db, layer);
+    const storageId = db.insert(
+      "_storage",
+      {
+        size: arrayBuffer.byteLength,
+        sha256,
+        ...(type !== undefined ? { contentType: type } : {}),
+      },
+      hooks.getTxTime(),
+      convexGlobal.sharedCounters,
+    );
+    db.storeFile(storageId, storedBlob);
+    return storageId;
+  });
 }
 
 function deleteBlobInActiveTx(
@@ -1545,12 +1672,14 @@ function createFastStorageReader(
   return {
     getUrl: async (storageId: GenericId<"_storage">): Promise<string | null> => {
       validateArg(storageId, 1, "getUrl", "storageId");
-      hooks.assertActiveLayer(layer);
-      return storageGetUrlFromDb(db, storageId, false);
+      return await hooks.runInLayer(layer, () =>
+        storageGetUrlFromDb(db, storageId, false),
+      );
     },
     getMetadata: async (storageId: GenericId<"_storage">) => {
-      hooks.assertActiveLayer(layer);
-      return storageGetMetadataFromDb(db, storageId, false);
+      return await hooks.runInLayer(layer, () =>
+        storageGetMetadataFromDb(db, storageId, false),
+      );
     },
   };
 }
@@ -1567,7 +1696,7 @@ function createFastStorageWriter(
     getUrl: reader.getUrl,
     getMetadata: reader.getMetadata,
     generateUploadUrl: async (): Promise<string> => {
-      hooks.assertActiveLayer(layer);
+      hooks.assertUsableLayer(layer);
       return generateUploadUrlString();
     },
     store: async (
@@ -1584,9 +1713,13 @@ function createFastStorageWriter(
         trackFileMetrics,
       ),
     get: async (storageId: GenericId<"_storage">): Promise<Blob | null> =>
-      getBlobInActiveTx(db, hooks, storageId, layer, trackFileMetrics),
+      await hooks.runInLayer(layer, () =>
+        getBlobInActiveTx(db, hooks, storageId, layer, trackFileMetrics),
+      ),
     delete: async (storageId: GenericId<"_storage">): Promise<void> => {
-      deleteBlobInActiveTx(db, hooks, storageId, layer);
+      await hooks.runInLayer(layer, () =>
+        deleteBlobInActiveTx(db, hooks, storageId, layer),
+      );
     },
   };
 }
@@ -1596,11 +1729,11 @@ function resolveStorageLayer(
 ): TransactionLayer | null {
   const frameUdfType = getCurrentFrame()?.execCtx?.udfType;
   if (frameUdfType === "query" || frameUdfType === "mutation") {
-    hooks.assertActiveLayer();
+    hooks.assertUsableLayer();
   }
   const activeLayer = hooks.getActiveLayerForCurrentFrame();
   if (activeLayer !== null) {
-    hooks.assertActiveLayer(activeLayer);
+    hooks.assertUsableLayer(activeLayer);
   }
   return activeLayer;
 }
@@ -1615,11 +1748,19 @@ function createFastStorageActionWriter(
     getUrl: async (storageId: GenericId<"_storage">): Promise<string | null> => {
       validateArg(storageId, 1, "getUrl", "storageId");
       const activeLayer = resolveStorageLayer(hooks);
-      return storageGetUrlFromDb(db, storageId, activeLayer === null);
+      return activeLayer === null
+        ? storageGetUrlFromDb(db, storageId, true)
+        : await hooks.runInLayer(activeLayer, () =>
+            storageGetUrlFromDb(db, storageId, false),
+          );
     },
     getMetadata: async (storageId: GenericId<"_storage">) => {
       const activeLayer = resolveStorageLayer(hooks);
-      return storageGetMetadataFromDb(db, storageId, activeLayer === null);
+      return activeLayer === null
+        ? storageGetMetadataFromDb(db, storageId, true)
+        : await hooks.runInLayer(activeLayer, () =>
+            storageGetMetadataFromDb(db, storageId, false),
+          );
     },
     generateUploadUrl: async (): Promise<string> => generateUploadUrlString(),
     store: async (
@@ -1631,6 +1772,8 @@ function createFastStorageActionWriter(
           "store() expects a Blob. If you are trying to store a Request, `await request.blob()` will give you the correct input.",
         );
       }
+      const capturedOptions =
+        options?.sha256 != null ? { sha256: options.sha256 } : undefined;
       const activeLayer = resolveStorageLayer(hooks);
       if (activeLayer !== null) {
         return await storeBlobInActiveTx(
@@ -1638,7 +1781,7 @@ function createFastStorageActionWriter(
           hooks,
           convexGlobal,
           blob,
-          options,
+          capturedOptions,
           activeLayer,
           false,
         );
@@ -1649,7 +1792,7 @@ function createFastStorageActionWriter(
           hooks,
           convexGlobal,
           blob,
-          options,
+          capturedOptions,
           undefined,
           false,
         ),
@@ -1658,14 +1801,18 @@ function createFastStorageActionWriter(
     get: async (storageId: GenericId<"_storage">): Promise<Blob | null> => {
       const activeLayer = resolveStorageLayer(hooks);
       if (activeLayer !== null) {
-        return db.getFile(storageId);
+        return await hooks.runInLayer(activeLayer, () =>
+          db.getFile(storageId),
+        );
       }
       return db.getCommittedFile(storageId);
     },
     delete: async (storageId: GenericId<"_storage">): Promise<void> => {
       const activeLayer = resolveStorageLayer(hooks);
       if (activeLayer !== null) {
-        deleteBlobInActiveTx(db, hooks, storageId, activeLayer);
+        await hooks.runInLayer(activeLayer, () =>
+          deleteBlobInActiveTx(db, hooks, storageId, activeLayer),
+        );
         return;
       }
       await hooks.runInComponent(componentPath, async () => {
@@ -1761,15 +1908,22 @@ function createFastMutationScheduler(
     ): Promise<DocumentId> => {
       const { functionPath, parsedArgs, scheduledTimeMs, name } =
         validateRunAfterArgs(delayMs, functionReference, args, componentPath);
-      return hooks.scheduleJobInTx(
-        db,
-        componentPath,
-        functionPath,
-        parsedArgs,
-        scheduledTimeMs,
-        name,
-        delayMs === 0,
-        layer,
+      let jobArgs: Value = parsedArgs;
+      if (layer.lock.held) {
+        hooks.assertUsableLayer(layer);
+        jobArgs = captureIfQueued(parsedArgs, "nestedArgs") as Value;
+      }
+      return await hooks.runInLayer(layer, () =>
+        hooks.scheduleJobInTx(
+          db,
+          componentPath,
+          functionPath,
+          jobArgs,
+          scheduledTimeMs,
+          name,
+          delayMs === 0,
+          layer,
+        ),
       );
     },
     runAt: async (
@@ -1779,22 +1933,67 @@ function createFastMutationScheduler(
     ): Promise<DocumentId> => {
       const { functionPath, parsedArgs, scheduledTimeMs, name } =
         validateRunAtArgs(msOrDate, functionReference, args, componentPath);
-      return hooks.scheduleJobInTx(
-        db,
-        componentPath,
-        functionPath,
-        parsedArgs,
-        scheduledTimeMs,
-        name,
-        false,
-        layer,
+      let jobArgs: Value = parsedArgs;
+      if (layer.lock.held) {
+        hooks.assertUsableLayer(layer);
+        jobArgs = captureIfQueued(parsedArgs, "nestedArgs") as Value;
+      }
+      return await hooks.runInLayer(layer, () =>
+        hooks.scheduleJobInTx(
+          db,
+          componentPath,
+          functionPath,
+          jobArgs,
+          scheduledTimeMs,
+          name,
+          false,
+          layer,
+        ),
       );
     },
     cancel: async (id: DocumentId): Promise<void> => {
       validateArg(id, 1, "cancel", "id");
-      hooks.cancelJobInMutation(db, id, layer);
+      await hooks.runInLayer(layer, () =>
+        hooks.cancelJobInMutation(db, id, layer),
+      );
     },
   };
+}
+
+function captureArgsForScheduler(parsedArgs: Record<string, Value>): Value {
+  try {
+    return normalizeAndCloneConvexValue(parsedArgs, "schedulerArgs");
+  } catch {
+    return parsedArgs;
+  }
+}
+
+function serializeNestedError(err: unknown): never {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    Symbol.for("ConvexError") in err
+  ) {
+    const convexErr = err as { data?: unknown; ConvexErrorSymbol?: symbol };
+    convexErr.ConvexErrorSymbol = Symbol.for("ConvexError");
+    if (convexErr.data === undefined) {
+      convexErr.data = null;
+    } else {
+      convexErr.data = normalizeAndCloneConvexValue(
+        convexErr.data,
+        "convexError",
+      );
+    }
+    throw err;
+  }
+  if (err instanceof Error) {
+    const plain = new Error(err.message);
+    if (err.stack !== undefined) {
+      plain.stack = err.stack;
+    }
+    throw plain;
+  }
+  throw new Error(String(err));
 }
 
 function createFastActionScheduler(
@@ -1810,12 +2009,13 @@ function createFastActionScheduler(
     ): Promise<DocumentId> => {
       const { functionPath, parsedArgs, scheduledTimeMs, name } =
         validateRunAfterArgs(delayMs, functionReference, args, componentPath);
+      const capturedArgs = captureArgsForScheduler(parsedArgs);
       return await hooks.runInComponent(componentPath, async () =>
         hooks.scheduleJobInTx(
           db,
           componentPath,
           functionPath,
-          parsedArgs,
+          capturedArgs,
           scheduledTimeMs,
           name,
           delayMs === 0,
@@ -1829,12 +2029,13 @@ function createFastActionScheduler(
     ): Promise<DocumentId> => {
       const { functionPath, parsedArgs, scheduledTimeMs, name } =
         validateRunAtArgs(msOrDate, functionReference, args, componentPath);
+      const capturedArgs = captureArgsForScheduler(parsedArgs);
       return await hooks.runInComponent(componentPath, async () =>
         hooks.scheduleJobInTx(
           db,
           componentPath,
           functionPath,
-          parsedArgs,
+          capturedArgs,
           scheduledTimeMs,
           name,
           false,
@@ -1856,6 +2057,7 @@ function createFastMeta(
   visibility: "public" | "internal",
   hooks?: FastRuntimeHooks,
   reqMeta?: RequestMetadataFake,
+  layer?: TransactionLayer,
 ) {
   const base = {
     getFunctionMetadata: async () => ({
@@ -1874,16 +2076,17 @@ function createFastMeta(
     hooks !== undefined
       ? {
           getSnapshotTs: () => hooks.getSnapshotTs(),
-          getTransactionMetrics: async () => {
-            const tracker = hooks.getMetricsTracker();
-            if (!tracker) {
-              throw new Error(
-                "getTransactionMetrics() can only be called from a query or mutation. " +
-                  "It is not available in actions or outside of a Convex function.",
-              );
-            }
-            return tracker.getTransactionMetrics();
-          },
+          getTransactionMetrics: async () =>
+            await hooks.runInLayer(layer, () => {
+              const tracker = hooks.getMetricsTracker();
+              if (!tracker) {
+                throw new Error(
+                  "getTransactionMetrics() can only be called from a query or mutation. " +
+                    "It is not available in actions or outside of a Convex function.",
+                );
+              }
+              return tracker.getTransactionMetrics();
+            }),
         }
       : undefined;
   const reqMetaObj =
@@ -1935,7 +2138,7 @@ export function createFastQueryCtx(params: {
       getUserIdentity: () => auth.getUserIdentity(),
     },
     storage: createFastStorageReader(db, hooks, layer),
-    meta: createFastMeta("query", execCtx, visibility, hooks),
+    meta: createFastMeta("query", execCtx, visibility, hooks, undefined, layer),
     runQuery: async (
       reference: FunctionReference<any, any, any, any>,
       args?: any,
@@ -1949,16 +2152,20 @@ export function createFastQueryCtx(params: {
           "`useStaleSnapshot` is only supported in mutations, not queries.",
         );
       }
-      hooks.assertActiveLayer(layer);
+      hooks.assertUsableLayer(layer);
       const path = getFunctionPathFromReference(
         reference,
         execCtx.componentPath,
       );
-      return await hooks.queryFromPath(
-        path,
-        parseArgs(args),
-        options?.transactionLimits,
-      );
+      try {
+        return await hooks.queryFromPath(
+          path,
+          parseArgs(args),
+          options?.transactionLimits,
+        );
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
   };
 }
@@ -2006,7 +2213,14 @@ export function createFastMutationCtx(params: {
       hooks,
       layer,
     ),
-    meta: createFastMeta("mutation", execCtx, visibility, hooks, reqMeta),
+    meta: createFastMeta(
+      "mutation",
+      execCtx,
+      visibility,
+      hooks,
+      reqMeta,
+      layer,
+    ),
     runQuery: async (
       reference: FunctionReference<any, any, any, any>,
       args?: any,
@@ -2015,35 +2229,43 @@ export function createFastMutationCtx(params: {
         transactionLimits?: Partial<TransactionMetrics>;
       },
     ) => {
-      hooks.assertActiveLayer(layer);
+      hooks.assertUsableLayer(layer);
       const path = getFunctionPathFromReference(
         reference,
         execCtx.componentPath,
       );
       const parsed = parseArgs(args);
-      return options?.useStaleSnapshot
-        ? await hooks.snapshotQueryFromPath(
-            path,
-            parsed,
-            options?.transactionLimits,
-          )
-        : await hooks.queryFromPath(path, parsed, options?.transactionLimits);
+      try {
+        return options?.useStaleSnapshot
+          ? await hooks.snapshotQueryFromPath(
+              path,
+              parsed,
+              options?.transactionLimits,
+            )
+          : await hooks.queryFromPath(path, parsed, options?.transactionLimits);
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
     runMutation: async (
       reference: FunctionReference<any, any, any, any>,
       args?: any,
       options?: { transactionLimits?: Partial<TransactionMetrics> },
     ) => {
-      hooks.assertActiveLayer(layer);
+      hooks.assertUsableLayer(layer);
       const path = getFunctionPathFromReference(
         reference,
         execCtx.componentPath,
       );
-      return await hooks.mutationFromPath(
-        path,
-        parseArgs(args),
-        options?.transactionLimits,
-      );
+      try {
+        return await hooks.mutationFromPath(
+          path,
+          parseArgs(args),
+          options?.transactionLimits,
+        );
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
   };
 }
@@ -2080,7 +2302,11 @@ export function createFastActionCtx(params: {
         reference,
         execCtx.componentPath,
       );
-      return await hooks.queryFromPath(path, parseArgs(args));
+      try {
+        return await hooks.queryFromPath(path, parseArgs(args));
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
     runMutation: async (
       reference: FunctionReference<any, any, any, any>,
@@ -2090,7 +2316,11 @@ export function createFastActionCtx(params: {
         reference,
         execCtx.componentPath,
       );
-      return await hooks.mutationFromPath(path, parseArgs(args));
+      try {
+        return await hooks.mutationFromPath(path, parseArgs(args));
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
     runAction: async (
       reference: FunctionReference<any, any, any, any>,
@@ -2100,7 +2330,11 @@ export function createFastActionCtx(params: {
         reference,
         execCtx.componentPath,
       );
-      return await hooks.actionFromPath(path, parseArgs(args));
+      try {
+        return await hooks.actionFromPath(path, parseArgs(args));
+      } catch (err) {
+        serializeNestedError(err);
+      }
     },
   };
 }
@@ -2127,14 +2361,16 @@ export function createSyscallBridge(
         return codec.stringify(convexToJson(hooks.getSnapshotTs()));
       }
       case "1.0/queryStream": {
-        hooks.assertActiveLayer();
+        hooks.assertUsableLayer();
         const spec = decodeQuerySpecFromSyscall(args.query);
-        hooks.getMetricsTracker()?.trackIndexRange();
-        const queryId = db.startQuery(
-          spec,
-          hooks.getProfileOut(),
-          (_doc, size) => hooks.getMetricsTracker()?.trackRead(size),
-        );
+        const queryId = db.startQuery(() => {
+          hooks.getMetricsTracker()?.trackIndexRange();
+          return db.openQueryStream(
+            spec,
+            hooks.getProfileOut(),
+            (_doc, size) => hooks.getMetricsTracker()?.trackRead(size),
+          );
+        });
         return codec.stringify({ queryId });
       }
       case "1.0/queryCleanup": {
@@ -2156,107 +2392,131 @@ export function createSyscallBridge(
     const codec = typeof jsonArgs === "string" ? globalThis.JSON : plainCodec;
     const args = codec.parse(jsonArgs);
     const db = hooks.getDb();
-    const tracker = hooks.getMetricsTracker();
 
     switch (op) {
       case "1.0/get": {
-        hooks.assertActiveLayer();
-        const { table, id } = args;
-        tracker?.trackIndexRange();
-        const doc = db.get(table, id);
-        const bytes = doc !== null ? db.lastReadSize : 0;
-        if (doc !== null) {
-          tracker?.trackRead(bytes);
-        }
-        recordGetProfile(hooks.getProfileOut(), db, table, id, doc, bytes);
-        return codec.stringify(convexToJson(doc));
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          const { table, id } = args;
+          tracker?.trackIndexRange();
+          const doc = db.get(table, id);
+          const bytes = doc !== null ? db.lastReadSize : 0;
+          if (doc !== null) {
+            tracker?.trackRead(bytes);
+          }
+          recordGetProfile(hooks.getProfileOut(), db, table, id, doc, bytes);
+          return codec.stringify(convexToJson(doc));
+        });
       }
       case "1.0/queryStreamNext": {
-        hooks.assertActiveLayer();
-        const { value, done } = db.queryNext(args.queryId);
-        return codec.stringify(convexToJson({ value, done }));
+        return await hooks.runInLayer(undefined, () => {
+          const { value, done } = db.queryNext(args.queryId);
+          return codec.stringify(convexToJson({ value, done }));
+        });
       }
       case "1.0/queryPage": {
-        hooks.assertActiveLayer();
-        const {
-          query,
-          cursor,
-          endCursor,
-          pageSize,
-          maximumRowsRead,
-          maximumBytesRead,
-        } = args;
-        enforcePaginationLimit(getCurrentFrame()?.execCtx?.pagination);
-        tracker?.trackIndexRange();
-        const spec = decodeQuerySpecFromSyscall(query);
-        const res = db.paginate(
-          {
-            query: spec,
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          const {
+            query,
             cursor,
             endCursor,
             pageSize,
             maximumRowsRead,
             maximumBytesRead,
-            onRead: makeReadTrackerCallback(tracker),
-          },
-          hooks.getProfileOut(),
-        );
-        return codec.stringify(convexToJson(res));
+          } = args;
+          enforcePaginationLimit(getCurrentFrame()?.execCtx?.pagination);
+          tracker?.trackIndexRange();
+          const spec = decodeQuerySpecFromSyscall(query);
+          const res = db.paginate(
+            {
+              query: spec,
+              cursor,
+              endCursor,
+              pageSize,
+              maximumRowsRead,
+              maximumBytesRead,
+              onRead: makeReadTrackerCallback(tracker),
+            },
+            hooks.getProfileOut(),
+          );
+          return codec.stringify(convexToJson(res));
+        });
       }
       case "1.0/insert": {
-        hooks.assertActiveLayer();
-        hooks.ensureComponentWritable(db);
-        const _id = db.insert(
-          args.table,
-          jsonToConvex(args.value) as Record<string, Value>,
-          hooks.getTxTime(),
-          convexGlobal.sharedCounters,
-        );
-        tracker?.trackWrite(db.lastWriteSize);
-        return codec.stringify({ _id });
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          hooks.ensureComponentWritable(db);
+          const _id = db.insert(
+            args.table,
+            jsonToConvex(args.value) as Record<string, Value>,
+            hooks.getTxTime(),
+            convexGlobal.sharedCounters,
+          );
+          tracker?.trackWrite(db.lastWriteSize);
+          return codec.stringify({ _id });
+        });
       }
       case "1.0/shallowMerge": {
-        hooks.assertActiveLayer();
-        const { table, id, value } = args;
-        trackExistingDocRead(db, tracker, table, id);
-        const decoded: Record<string, Value | undefined> = {};
-        const entries = rawEntries(value);
-        for (let i = 0; i < entries.length; i++) {
-          const [k, v] = entries[i]!;
-          setOwnProp(decoded, k, decodeSyscallValue(v as JSONValue));
-        }
-        hooks.ensureComponentWritable(db);
-        db.patch(table, id, decoded);
-        tracker?.trackWrite(db.lastWriteSize);
-        return codec.stringify({});
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          const { table, id, value } = args;
+          trackExistingDocRead(db, tracker, table, id);
+          const decoded: Record<string, Value | undefined> = {};
+          const entries = rawEntries(value);
+          for (let i = 0; i < entries.length; i++) {
+            const [k, v] = entries[i]!;
+            setOwnProp(decoded, k, decodeSyscallValue(v as JSONValue));
+          }
+          hooks.ensureComponentWritable(db);
+          db.patch(table, id, decoded);
+          tracker?.trackWrite(db.lastWriteSize);
+          return codec.stringify({});
+        });
       }
       case "1.0/replace": {
-        hooks.assertActiveLayer();
-        const { table, id, value } = args;
-        trackExistingDocRead(db, tracker, table, id);
-        const decoded = jsonToConvex(value) as Record<string, Value>;
-        hooks.ensureComponentWritable(db);
-        db.replace(table, id, decoded);
-        tracker?.trackWrite(db.lastWriteSize);
-        return codec.stringify({});
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          const { table, id, value } = args;
+          trackExistingDocRead(db, tracker, table, id);
+          const decoded = jsonToConvex(value) as Record<string, Value>;
+          hooks.ensureComponentWritable(db);
+          db.replace(table, id, decoded);
+          tracker?.trackWrite(db.lastWriteSize);
+          return codec.stringify({});
+        });
       }
       case "1.0/remove": {
-        hooks.assertActiveLayer();
-        const { table, id } = args;
-        trackExistingDocRead(db, tracker, table, id);
-        hooks.ensureComponentWritable(db);
-        db.delete(table, id);
-        tracker?.trackWrite(0);
-        return codec.stringify({});
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          const { table, id } = args;
+          trackExistingDocRead(db, tracker, table, id);
+          hooks.ensureComponentWritable(db);
+          db.delete(table, id);
+          tracker?.trackWrite(0);
+          return codec.stringify({});
+        });
       }
       case "1.0/getTransactionMetrics": {
-        if (tracker) {
-          return codec.stringify(convexToJson(tracker.getTransactionMetrics()));
+        const frameUdfType = getCurrentFrame()?.execCtx?.udfType;
+        if (frameUdfType !== "query" && frameUdfType !== "mutation") {
+          throw new Error(
+            "getTransactionMetrics() can only be called from a query or mutation. " +
+              "It is not available in actions or outside of a Convex function.",
+          );
         }
-        throw new Error(
-          "getTransactionMetrics() can only be called from a query or mutation. " +
-            "It is not available in actions or outside of a Convex function.",
-        );
+        return await hooks.runInLayer(undefined, () => {
+          const tracker = hooks.getMetricsTracker();
+          if (tracker) {
+            return codec.stringify(
+              convexToJson(tracker.getTransactionMetrics()),
+            );
+          }
+          throw new Error(
+            "getTransactionMetrics() can only be called from a query or mutation. " +
+              "It is not available in actions or outside of a Convex function.",
+          );
+        });
       }
       case "1.0/getFunctionMetadata": {
         const execCtx = getCurrentFrame()?.execCtx;
@@ -2345,7 +2605,7 @@ export function createSyscallBridge(
       case "1.0/runUdf": {
         const frameUdfType = getCurrentFrame()?.execCtx?.udfType;
         if (frameUdfType === "query" || frameUdfType === "mutation") {
-          hooks.assertActiveLayer();
+          hooks.assertUsableLayer();
         }
         const {
           udfType,
@@ -2430,14 +2690,16 @@ export function createSyscallBridge(
         const parsedArgs = jsonToConvex(fnArgs);
         const componentPath = getCurrentComponentPath();
         const scheduledTimeMs = tsInSecs * 1000;
-        const jobId = hooks.scheduleJobInTx(
-          db,
-          componentPath,
-          functionPath,
-          parsedArgs,
-          scheduledTimeMs,
-          name ?? functionPath.udfPath,
-          scheduledTimeMs <= hooks.getTxTime(),
+        const jobId = await hooks.runInLayer(undefined, () =>
+          hooks.scheduleJobInTx(
+            db,
+            componentPath,
+            functionPath,
+            parsedArgs,
+            scheduledTimeMs,
+            name ?? functionPath.udfPath,
+            scheduledTimeMs <= hooks.getTxTime(),
+          ),
         );
         return codec.stringify(convexToJson(jobId));
       }
@@ -2449,7 +2711,9 @@ export function createSyscallBridge(
         return codec.stringify({});
       }
       case "1.0/cancel_job": {
-        hooks.cancelJobInMutation(db, args.id);
+        await hooks.runInLayer(undefined, () =>
+          hooks.cancelJobInMutation(db, args.id),
+        );
         return codec.stringify({});
       }
       case "1.0/actions/vectorSearch": {
@@ -2467,7 +2731,9 @@ export function createSyscallBridge(
         const { storageId } = args;
         const activeLayer = resolveStorageLayer(hooks);
         if (activeLayer !== null) {
-          deleteBlobInActiveTx(db, hooks, storageId, activeLayer);
+          await hooks.runInLayer(activeLayer, () =>
+            deleteBlobInActiveTx(db, hooks, storageId, activeLayer),
+          );
         } else {
           await hooks.runInComponent(getCurrentComponentPath(), async () => {
             deleteBlobInActiveTx(db, hooks, storageId, undefined);
@@ -2478,17 +2744,23 @@ export function createSyscallBridge(
       case "1.0/storageGetUrl": {
         const { storageId } = args;
         const activeLayer = resolveStorageLayer(hooks);
-        const url = storageGetUrlFromDb(db, storageId, activeLayer === null);
+        const url =
+          activeLayer === null
+            ? storageGetUrlFromDb(db, storageId, true)
+            : await hooks.runInLayer(activeLayer, () =>
+                storageGetUrlFromDb(db, storageId, false),
+              );
         return codec.stringify(convexToJson(url));
       }
       case "1.0/storageGetMetadata": {
         const { storageId } = args;
         const activeLayer = resolveStorageLayer(hooks);
-        const meta = storageGetMetadataFromDb(
-          db,
-          storageId,
-          activeLayer === null,
-        );
+        const meta =
+          activeLayer === null
+            ? storageGetMetadataFromDb(db, storageId, true)
+            : await hooks.runInLayer(activeLayer, () =>
+                storageGetMetadataFromDb(db, storageId, false),
+              );
         return codec.stringify(convexToJson(meta));
       }
       case "1.0/storageStore": {
@@ -2525,36 +2797,58 @@ export function createSyscallBridge(
       case "1.0/storageGet": {
         const { storageId } = args;
         const activeLayer = resolveStorageLayer(hooks);
-        const file =
+        const result =
           activeLayer !== null
-            ? getBlobInActiveTx(db, hooks, storageId, activeLayer, true)
-            : db.getCommittedFile(storageId);
-        if (file == null) {
+            ? await hooks.runInLayer(activeLayer, () => {
+                const file = getBlobInActiveTx(
+                  db,
+                  hooks,
+                  storageId,
+                  activeLayer,
+                  true,
+                );
+                if (file == null) {
+                  return null;
+                }
+                const metadata = readStorageDoc(db, storageId, false)!;
+                return { file, contentType: metadata.contentType ?? null };
+              })
+            : (() => {
+                const file = db.getCommittedFile(storageId);
+                if (file == null) {
+                  return null;
+                }
+                const metadata = readStorageDoc(db, storageId, true)!;
+                return { file, contentType: metadata.contentType ?? null };
+              })();
+        if (result == null) {
           return codec.stringify(null);
         }
-        const metadata = readStorageDoc(db, storageId, activeLayer === null)!;
         return codec.stringify({
-          blob: Base64.fromByteArray(new Uint8Array(await file.arrayBuffer())),
-          contentType: metadata.contentType ?? null,
+          blob: Base64.fromByteArray(
+            new Uint8Array(await result.file.arrayBuffer()),
+          ),
+          contentType: result.contentType,
         });
       }
       case "1.0/storageGenerateUploadUrl": {
         return codec.stringify(convexToJson(generateUploadUrlString()));
       }
       case "1.0/count": {
-        hooks.assertActiveLayer();
-        const count = db.count(
-          {
-            source: {
-              type: "FullTableScan",
-              tableName: args.table,
-              order: "asc",
+        return await hooks.runInLayer(undefined, () => {
+          const count = db.count(
+            {
+              source: {
+                type: "FullTableScan",
+                tableName: args.table,
+                order: "asc",
+              },
+              operators: [],
             },
-            operators: [],
-          },
-          hooks.getProfileOut(),
-        );
-        return codec.stringify(count);
+            hooks.getProfileOut(),
+          );
+          return codec.stringify(count);
+        });
       }
       case "1.0/auditLog": {
         return codec.stringify(null);
@@ -2622,6 +2916,8 @@ export function createSyscallBridge(
           blob: Blob;
           options?: { sha256?: string };
         };
+        const capturedOptions =
+          options?.sha256 != null ? { sha256: options.sha256 } : undefined;
         const activeLayer = resolveStorageLayer(hooks);
         if (activeLayer !== null) {
           return await storeBlobInActiveTx(
@@ -2629,7 +2925,7 @@ export function createSyscallBridge(
             hooks,
             convexGlobal,
             blob,
-            options,
+            capturedOptions,
             activeLayer,
             false,
           );
@@ -2640,7 +2936,7 @@ export function createSyscallBridge(
             hooks,
             convexGlobal,
             blob,
-            options,
+            capturedOptions,
             undefined,
             false,
           ),
@@ -2650,7 +2946,9 @@ export function createSyscallBridge(
         const { storageId } = args as { storageId: GenericId<"_storage"> };
         const activeLayer = resolveStorageLayer(hooks);
         if (activeLayer !== null) {
-          return db.getFile(storageId);
+          return await hooks.runInLayer(activeLayer, () =>
+            db.getFile(storageId),
+          );
         }
         return db.getCommittedFile(storageId);
       }

@@ -1,6 +1,7 @@
 import {
   actionGeneric,
   internalMutationGeneric,
+  internalQueryGeneric,
   makeFunctionReference,
   mutationGeneric,
   queryGeneric,
@@ -24,6 +25,18 @@ const getStorageDocRef = makeFunctionReference<
   { id: string },
   any
 >("oracle:getStorageDoc");
+
+const fidelity8ChildReadLogsRef = makeFunctionReference<
+  "query",
+  Record<string, never>,
+  string[]
+>("oracle:fidelity8_childReadLogs");
+
+const fidelity8ChildWriteLogRef = makeFunctionReference<
+  "mutation",
+  { msg: string; shouldThrow: boolean },
+  string
+>("oracle:fidelity8_childWriteLog");
 
 export const fidelity1_seed = mutationGeneric({
   args: {},
@@ -447,6 +460,89 @@ export const fuzz_paginateAll = queryGeneric({
       isDone: res.isDone,
       continueCursor: res.continueCursor,
       keys: res.page.map((d: any) => d.key),
+    };
+  },
+});
+
+export const fidelity8_childReadLogs = internalQueryGeneric({
+  args: {},
+  handler: async (ctx) => {
+    const docs = await ctx.db.query("logs").collect();
+    return docs.map((d: any) => d.msg);
+  },
+});
+
+export const fidelity8_childWriteLog = internalMutationGeneric({
+  args: { msg: v.string(), shouldThrow: v.boolean() },
+  handler: async (ctx, { msg, shouldThrow }) => {
+    await ctx.db.insert("logs", { msg });
+    if (shouldThrow) {
+      throw new Error(`child-fail:${msg}`);
+    }
+    return msg;
+  },
+});
+
+export const fidelity8_promiseAllQueryInterleave = queryGeneric({
+  args: {},
+  handler: async (ctx) => {
+    const [childMsgs, parentMsgs] = await Promise.all([
+      (ctx as any).runQuery(fidelity8ChildReadLogsRef, {}),
+      (async () => {
+        const first = await ctx.db.query("logs").first();
+        const all = await ctx.db.query("logs").collect();
+        return {
+          firstMsg: first?.msg ?? null,
+          allMsgs: all.map((d: any) => d.msg),
+        };
+      })(),
+    ]);
+    return { childMsgs, parentMsgs };
+  },
+});
+
+export const fidelity8_promiseAllMutationInterleave = mutationGeneric({
+  args: {},
+  handler: async (ctx) => {
+    const existing = await ctx.db.query("logs").collect();
+    for (const doc of existing) {
+      await ctx.db.delete(doc._id);
+    }
+    await ctx.db.insert("logs", { msg: "seed" });
+
+    const [childOk, parentOk] = await Promise.all([
+      (ctx as any).runMutation(fidelity8ChildWriteLogRef, {
+        msg: "child-ok",
+        shouldThrow: false,
+      }),
+      (async () => {
+        await ctx.db.insert("logs", { msg: "parent-ok" });
+        return "parent-ok";
+      })(),
+    ]);
+
+    const [childFailed, parentSurvived] = await Promise.all([
+      (ctx as any)
+        .runMutation(fidelity8ChildWriteLogRef, {
+          msg: "child-rolled-back",
+          shouldThrow: true,
+        })
+        .catch(() => "caught-child-error"),
+      (async () => {
+        await ctx.db.insert("logs", { msg: "parent-survived" });
+        return "parent-survived";
+      })(),
+    ]);
+
+    const finalLogs = (await ctx.db.query("logs").collect()).map(
+      (d: any) => d.msg,
+    );
+    return {
+      childOk,
+      parentOk,
+      childFailed,
+      parentSurvived,
+      finalLogs,
     };
   },
 });

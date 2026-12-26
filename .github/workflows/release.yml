@@ -159,9 +159,41 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
           CONVEX_VER="$(node -p 'require("./UPSTREAM.json").upstream.convex.version')"
           CT_VER="$(node -p 'require("./UPSTREAM.json").upstream.convexTest.version')"
           ORACLE_VER="$(node -p 'require("./UPSTREAM.json").upstream.oracle.release')"
+          PREV_TAG="$(git tag --sort=-v:refname | grep -Fx -v "${GITHUB_REF_NAME}" | head -n 1 || true)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+
+          node -e '
+            const fs = require("node:fs");
+            const [version, tag, prevTag, convexVer, ctVer, oracleVer, repo, outPath] = process.argv.slice(1);
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+            const headerPrefix = `## [${version}]`;
+            const startIdx = lines.findIndex((line) => line.startsWith(headerPrefix));
+            let body = "";
+            if (startIdx !== -1) {
+              let endIdx = lines.length;
+              for (let i = startIdx + 1; i < lines.length; i++) {
+                if (lines[i].startsWith("## [")) {
+                  endIdx = i;
+                  break;
+                }
+              }
+              body = lines.slice(startIdx + 1, endIdx).join("\n").trim();
+            }
+            const parts = [
+              `Drop-in replacement for \`convex-test\` targeting \`convex@${convexVer}\` (upstream \`convex-test@${ctVer}\` conformance, verified against \`convex-local-backend\` \`${oracleVer}\`).`,
+            ];
+            if (body) parts.push(body);
+            if (prevTag) {
+              parts.push(`**Full Changelog:** https://github.com/${repo}/compare/${prevTag}...${tag}`);
+            }
+            fs.writeFileSync(outPath, parts.join("\n\n") + "\n", "utf8");
+          ' "$VERSION" "${GITHUB_REF_NAME}" "$PREV_TAG" "$CONVEX_VER" "$CT_VER" "$ORACLE_VER" "${GITHUB_REPOSITORY}" "$NOTES_FILE"
+
           PRERELEASE_FLAG=()
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
@@ -169,4 +201,4 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             "${PRERELEASE_FLAG[@]}" \
             --title "convex-sim ${GITHUB_REF_NAME}" \
-            --notes "Drop-in replacement for \`convex-test\` targeting \`convex@${CONVEX_VER}\` (upstream \`convex-test@${CT_VER}\` conformance, verified against \`convex-local-backend\` \`${ORACLE_VER}\`)."
+            --notes-file "$NOTES_FILE"

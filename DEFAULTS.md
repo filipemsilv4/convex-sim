@@ -92,6 +92,7 @@ In the cases below, stock `convex-test@0.0.76` diverges from real `convex-local-
 | **15** | `NaN` `_creationTime` index ordering | Falls through to `_id` tie-breaking cleanly | Falls through to `_id` tie-breaking instead of colliding in secondary and `by_creation_time` comparators |
 | **16** | Generated `_id` counter scope | Uses one shared counter across all tables | Uses one counter per table (starting at `10000` per table) for bounded ID pooling and O(1) lookup |
 | **17** | Sparse arrays (`[1, , 2]`) in values | Serializes empty holes as `null` | Rejects sparse array holes as unsupported `undefined` values |
+| **18** | Action `ctx.vectorSearch` transaction isolation | Reads uncommitted writes from unrelated concurrent transactions | Reads committed state only unless invoked inside an active transaction on the same instance (`t.action` nested inside `t.run` still sees the caller's writes; detached actions outliving `t.run` see committed state only) |
 
 ---
 

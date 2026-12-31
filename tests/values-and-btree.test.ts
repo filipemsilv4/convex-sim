@@ -22,6 +22,9 @@ import {
   internNestedKeys,
   lastNormalizeMeta,
   normalizeAndCloneConvexValue,
+  packSizeAndSlot,
+  unpackEntrySize,
+  unpackEntrySlot,
   utf8ByteLength,
 } from "../src/engine/values.js";
 import {
@@ -1594,6 +1597,207 @@ describe("write pipeline edge cases, getters, errors, and retention bounds", () 
       });
     } finally {
       tStrict.dispose();
+    }
+  });
+
+  test("packSizeAndSlot round-trips across 1 MiB, 16 MiB Smi boundary, 32 MiB, and oversized system docs", () => {
+    const sizes = [
+      0,
+      1,
+      1024,
+      (1 << 20) + 123,
+      (16 << 20) - 1,
+      16 << 20,
+      0x1ffffff,
+      0x2000000,
+      (64 << 20) + 777,
+      100_000_000_000,
+    ];
+    for (const size of sizes) {
+      for (const slot of [0, 1, 15, 31, 62, 63]) {
+        const packed = packSizeAndSlot(size, slot);
+        expect(unpackEntrySize(packed)).toBe(size);
+        expect(unpackEntrySlot(packed)).toBe(slot);
+      }
+    }
+
+    const db = new PersistentDatabase(null, "");
+    db.startTransaction(false);
+    const over1MiB = "a".repeat((1 << 20) + 1024);
+    const id1 = db.insert("_sys_large", { payload: over1MiB }, 1000);
+    const over16MiB = "b".repeat((16 << 20) + 1024);
+    const id16 = db.insert("_sys_large", { payload: over16MiB }, 1001);
+    db.commit(1000n);
+
+    const doc1 = db.get("_sys_large", id1)!;
+    const doc16 = db.get("_sys_large", id16)!;
+    expect(db.getStoredDocSize("_sys_large", id1)).toBe(
+      computeConvexValueSize(doc1),
+    );
+    expect(db.getStoredDocSize("_sys_large", id16)).toBe(
+      computeConvexValueSize(doc16),
+    );
+    expect((doc1.payload as string).length).toBe((1 << 20) + 1024);
+    expect((doc16.payload as string).length).toBe((16 << 20) + 1024);
+  });
+
+  test("throwing Symbol getter on returned object is never invoked", async () => {
+    const schema = defineSchema({
+      items: defineTable({ name: v.string(), count: v.number() }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      const id = await t.run((ctx) =>
+        ctx.db.insert("items", { name: "alpha", count: 1 }),
+      );
+      let symCalls = 0;
+      const sym = Symbol("boom");
+
+      const returnedDbDoc = await t.query(async (ctx) => {
+        const doc = (await ctx.db.get(id)) as Record<PropertyKey, unknown>;
+        Object.defineProperty(doc, sym, {
+          enumerable: true,
+          get() {
+            symCalls += 1;
+            throw new Error("symbol getter must not run");
+          },
+        });
+        return doc;
+      });
+      expect(symCalls).toBe(0);
+      expect(returnedDbDoc.name).toBe("alpha");
+      expect(returnedDbDoc.count).toBe(1);
+
+      const returnedPlain = await t.query(async () => {
+        const obj: Record<PropertyKey, unknown> = { a: 1, b: "ok" };
+        Object.defineProperty(obj, sym, {
+          enumerable: true,
+          get() {
+            symCalls += 1;
+            throw new Error("symbol getter must not run");
+          },
+        });
+        return obj;
+      });
+      expect(symCalls).toBe(0);
+      expect(returnedPlain).toEqual({ a: 1, b: "ok" });
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("prefix-bucketed index build preserves exact UTF-8 surrogate vs PUA order and 2-field edge cases", async () => {
+    const longTable = "table_name_longer_than_twenty_seven_chars";
+    const schema = defineSchema({
+      unicodeRows: defineTable({
+        tag: v.string(),
+        rank: v.any(),
+        seq: v.number(),
+      })
+        .index("by_tag", ["tag"])
+        .index("by_tag_rank", ["tag", "rank"]),
+      [longTable]: defineTable({
+        tag: v.string(),
+        seq: v.number(),
+      }).index("by_tag", ["tag"]),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 40; i++) {
+          const tag = i % 2 === 0 ? "😀" : "\uE000";
+          const rank = i % 5 === 0 ? 10 : i % 5 === 1 ? -5 : 10 - (i % 5);
+          await ctx.db.insert("unicodeRows", { tag, rank, seq: i });
+        }
+        for (let i = 0; i < 40; i++) {
+          await ctx.db.insert(longTable, {
+            tag: i % 2 === 0 ? "😀" : "\uE000",
+            seq: i,
+          });
+        }
+      });
+
+      const byTag = await t.query((ctx) =>
+        ctx.db.query("unicodeRows").withIndex("by_tag").collect(),
+      );
+      expect(byTag).toHaveLength(40);
+      expect(byTag.slice(0, 20).every((r) => r.tag === "\uE000")).toBe(true);
+      expect(byTag.slice(20).every((r) => r.tag === "😀")).toBe(true);
+      for (let i = 1; i < 20; i++) {
+        expect(byTag[i - 1]!.seq).toBeLessThan(byTag[i]!.seq);
+      }
+      for (let i = 21; i < 40; i++) {
+        expect(byTag[i - 1]!.seq).toBeLessThan(byTag[i]!.seq);
+      }
+
+      const puaLookup = await t.query((ctx) =>
+        ctx.db
+          .query("unicodeRows")
+          .withIndex("by_tag", (q) => q.eq("tag", "\uE000"))
+          .collect(),
+      );
+      expect(puaLookup).toHaveLength(20);
+      const emojiLookup = await t.query((ctx) =>
+        ctx.db
+          .query("unicodeRows")
+          .withIndex("by_tag", (q) => q.eq("tag", "😀"))
+          .collect(),
+      );
+      expect(emojiLookup).toHaveLength(20);
+
+      const byTagRank = await t.query((ctx) =>
+        ctx.db.query("unicodeRows").withIndex("by_tag_rank").collect(),
+      );
+      expect(byTagRank).toHaveLength(40);
+      for (let i = 1; i < byTagRank.length; i++) {
+        const prev = byTagRank[i - 1]!;
+        const cur = byTagRank[i]!;
+        const cmp = compareKeyTuples(
+          [prev.tag, prev.rank, prev._creationTime, prev._id],
+          [cur.tag, cur.rank, cur._creationTime, cur._id],
+        );
+        expect(cmp).toBeLessThan(0);
+      }
+
+      await t.run(async (ctx) => {
+        await ctx.db.insert("unicodeRows", { tag: "\uE000", rank: -0, seq: 100 });
+        await ctx.db.insert("unicodeRows", { tag: "\uE000", rank: 0, seq: 101 });
+        await ctx.db.insert("unicodeRows", { tag: "\uE000", rank: Number.NaN, seq: 102 });
+        await ctx.db.insert("unicodeRows", { tag: "😀", rank: "str", seq: 103 });
+      });
+
+      const snap = t.snapshot();
+      const fork = snap.fork();
+      try {
+        const mixed = await fork.query((ctx) =>
+          ctx.db.query("unicodeRows").withIndex("by_tag_rank").collect(),
+        );
+        expect(mixed).toHaveLength(44);
+        for (let i = 1; i < mixed.length; i++) {
+          const prev = mixed[i - 1]!;
+          const cur = mixed[i]!;
+          const cmp = compareKeyTuples(
+            [prev.tag, prev.rank, prev._creationTime, prev._id],
+            [cur.tag, cur.rank, cur._creationTime, cur._id],
+          );
+          expect(cmp).toBeLessThan(0);
+        }
+      } finally {
+        fork.dispose();
+      }
+
+      const longRows = await t.query((ctx) =>
+        ctx.db.query(longTable).withIndex("by_tag").collect(),
+      );
+      expect(longRows).toHaveLength(40);
+      expect(longRows.slice(0, 20).every((r) => r.tag === "\uE000")).toBe(true);
+      expect(longRows.slice(20).every((r) => r.tag === "😀")).toBe(true);
+    } finally {
+      t.dispose();
     }
   });
 });

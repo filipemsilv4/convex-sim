@@ -1,19 +1,23 @@
 import type { Value } from "convex/values";
+import { RawMath } from "../engine/intrinsics.js";
 import type { DocumentId } from "../engine/types.js";
 import {
   type ConvexGlobal,
   type FunctionPath,
   convexFrameStorage,
+  ensureComponentDb,
   frameworkGetClearTimeout,
   frameworkGetSetTimeout,
   getCurrentFrame,
   originalGlobalSetTimeout,
   realClearTimeout,
+  realDateNow,
   realSetTimeout,
   virtualNow,
 } from "./context.js";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const NEAR_REAL_TIMER_THRESHOLD_MS = 250;
 
 interface GlobalTrackedJob {
   readonly scheduler: Scheduler;
@@ -235,12 +239,21 @@ export interface SchedulerSnapshot {
 
 const EMPTY_HEAP_SNAPSHOT: PersistentMinHeapSnapshot<ScheduledJobEntry> =
   Object.freeze({ root: null, size: 0 });
-const EMPTY_SCHEDULER_SNAPSHOT: SchedulerSnapshot = Object.freeze({
+export const EMPTY_SCHEDULER_SNAPSHOT: SchedulerSnapshot = Object.freeze({
   heap: EMPTY_HEAP_SNAPSHOT,
   nextSeq: 0,
   launchedSeqs: null,
   canceledJobIds: null,
 });
+
+export function isEmptySchedulerSnapshot(snap: SchedulerSnapshot): boolean {
+  return (
+    snap.nextSeq === 0 &&
+    snap.heap.size === 0 &&
+    (snap.launchedSeqs === null || snap.launchedSeqs.size === 0) &&
+    (snap.canceledJobIds === null || snap.canceledJobIds.size === 0)
+  );
+}
 const EMPTY_JOBS: readonly ScheduledJobEntry[] = Object.freeze([]);
 const EMPTY_CANCELS: readonly DocumentId[] = Object.freeze([]);
 
@@ -249,6 +262,7 @@ interface ArmedJobTimer {
   setTimeoutFn: typeof globalThis.setTimeout;
   clearTimeoutFn: typeof globalThis.clearTimeout;
   remainingDelayMs: number;
+  armedAtRealMs: number;
   job: ScheduledJobEntry;
 }
 
@@ -282,10 +296,6 @@ export class Scheduler {
   ) {
     this._autoArmScheduler = autoArmScheduler;
     this._executor = executor;
-  }
-
-  get autoArmScheduler(): boolean {
-    return this._autoArmScheduler;
   }
 
   get isArmed(): boolean {
@@ -386,6 +396,10 @@ export class Scheduler {
 
   startTransaction(): void {
     this._txDepth += 1;
+  }
+
+  syncTransactionDepth(depth: number): void {
+    this._txDepth = depth;
   }
 
   stageJob(
@@ -648,7 +662,7 @@ export class Scheduler {
         const initialDelay =
           job.immediate === true
             ? 0
-            : Math.max(0, job.scheduledTime - commitWallNow);
+            : RawMath.max(0, job.scheduledTime - commitWallNow);
         this._armJobTimer(job, initialDelay);
       }
     }
@@ -710,8 +724,8 @@ export class Scheduler {
       return;
     }
 
-    const remainingDelayMs = Math.max(0, initialDelayMs);
-    const chunk = Math.min(MAX_TIMEOUT_MS, remainingDelayMs);
+    const remainingDelayMs = RawMath.max(0, initialDelayMs);
+    const chunk = RawMath.min(MAX_TIMEOUT_MS, remainingDelayMs);
     const setTimeoutFn = frameworkGetSetTimeout();
     const clearTimeoutFn = frameworkGetClearTimeout();
     const capturedGlobal = this._convexGlobal;
@@ -721,6 +735,7 @@ export class Scheduler {
       setTimeoutFn,
       clearTimeoutFn,
       remainingDelayMs,
+      armedAtRealMs: realDateNow(),
       job,
     };
 
@@ -784,7 +799,7 @@ export class Scheduler {
         continue;
       }
       const delay =
-        job.immediate === true ? 0 : Math.max(0, job.scheduledTime - now);
+        job.immediate === true ? 0 : RawMath.max(0, job.scheduledTime - now);
       toArm.push({ job, delay });
     }
     toArm.sort((a, b) =>
@@ -852,6 +867,30 @@ export class Scheduler {
     }
   }
 
+  private _hasActionablePendingTimer(): boolean {
+    const timers = this._jobTimers;
+    if (timers === null || timers.size === 0) {
+      return false;
+    }
+    if (this._convexGlobal.transactionManager.isInTransaction()) {
+      return true;
+    }
+    const nowRealMs = realDateNow();
+    for (const entry of timers.values()) {
+      if (entry.setTimeoutFn !== originalGlobalSetTimeout) {
+        return true;
+      }
+      if (
+        entry.job.immediate === true ||
+        entry.armedAtRealMs + entry.remainingDelayMs - nowRealMs <=
+          NEAR_REAL_TIMER_THRESHOLD_MS
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async finishAllScheduledFunctions(
     advanceTimers: () => void,
     maxIterations = 100,
@@ -893,8 +932,7 @@ export class Scheduler {
 
       if (!this.anyFunctionsRunning()) {
         if (
-          this._jobTimers === null ||
-          this._jobTimers.size === 0 ||
+          !this._hasActionablePendingTimer() ||
           idleTurns >= maxIdleTurns
         ) {
           return;
@@ -1029,7 +1067,7 @@ export class Scheduler {
             next.scheduledTime <= targetTime
           ) {
             this._convexGlobal._clockOffsetMs +=
-              Math.trunc(next.scheduledTime) - now;
+              RawMath.trunc(next.scheduledTime) - now;
           }
           const job = this._pendingJobs!.pop()!;
           steps += 1;
@@ -1184,7 +1222,13 @@ export class Scheduler {
     }
     const commitTs = tm.allocateCommitTs();
     for (const comp of this._convexGlobal.components.values()) {
-      const db = comp.db;
+      if (
+        comp.db === null &&
+        !comp.snapshot!.state.tables.has("_scheduled_functions")
+      ) {
+        continue;
+      }
+      const db = ensureComponentDb(comp);
       const toCancel: DocumentId[] = [];
       const cursor = db.openQueryStream({
         source: {

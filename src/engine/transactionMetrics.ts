@@ -17,6 +17,8 @@
  * Adapted from convex/convex-test's `transactionMetrics.ts`.
  */
 
+import { RawMath } from "./intrinsics.js";
+
 export type TransactionMetrics = {
   bytesRead: number;
   bytesWritten: number;
@@ -367,7 +369,7 @@ export class TransactionMetricsTracker {
       for (const key of Object.keys(limits) as (keyof TransactionMetrics)[]) {
         const requested = transactionLimits[key];
         if (requested !== undefined) {
-          limits[key] = Math.min(
+          limits[key] = RawMath.min(
             parent.limits[key],
             parent.metrics[key] + requested,
           );

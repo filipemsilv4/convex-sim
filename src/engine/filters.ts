@@ -421,6 +421,55 @@ function cosineSimilarityFloat32(
   return dot / (queryNorm * RawMath.sqrt(docNormSq));
 }
 
+interface VectorHeapEntry {
+  _id: VectorSearchResult["_id"];
+  _score: number;
+  seq: number;
+}
+
+function isWorseVectorEntry(a: VectorHeapEntry, b: VectorHeapEntry): boolean {
+  return a._score < b._score || (a._score === b._score && a.seq > b.seq);
+}
+
+function siftUpVectorHeap(heap: VectorHeapEntry[], idx: number): void {
+  const item = heap[idx]!;
+  let pos = idx;
+  while (pos > 0) {
+    const parentIdx = (pos - 1) >> 1;
+    const parent = heap[parentIdx]!;
+    if (!isWorseVectorEntry(item, parent)) {
+      break;
+    }
+    heap[pos] = parent;
+    pos = parentIdx;
+  }
+  heap[pos] = item;
+}
+
+function siftDownVectorHeap(heap: VectorHeapEntry[], idx: number): void {
+  const len = heap.length;
+  const item = heap[idx]!;
+  let pos = idx;
+  while (true) {
+    const left = (pos << 1) + 1;
+    if (left >= len) {
+      break;
+    }
+    let worst = left;
+    const right = left + 1;
+    if (right < len && isWorseVectorEntry(heap[right]!, heap[left]!)) {
+      worst = right;
+    }
+    const worstChild = heap[worst]!;
+    if (!isWorseVectorEntry(worstChild, item)) {
+      break;
+    }
+    heap[pos] = worstChild;
+    pos = worst;
+  }
+  heap[pos] = item;
+}
+
 export function evaluateVectorSearch(
   docs: Iterable<StoredDocument>,
   schemaTables: ReadonlyMap<string, SchemaTableExport> | null,
@@ -468,7 +517,15 @@ export function evaluateVectorSearch(
         : [expressions];
 
   const { vectorField } = vectorIndex;
-  const scored: VectorSearchResult[] = [];
+  const rawLimit = limit ?? 10;
+  const effectiveLimit =
+    Number.isNaN(rawLimit) || rawLimit <= 0
+      ? 0
+      : rawLimit === Infinity
+        ? Infinity
+        : RawMath.trunc(rawLimit);
+  const heap: VectorHeapEntry[] = [];
+  let seq = 0;
 
   for (const doc of docs) {
     let matches = true;
@@ -499,13 +556,32 @@ export function evaluateVectorSearch(
     if (Number.isNaN(score)) {
       continue;
     }
-    scored.push({ _id: doc._id, _score: score });
+    if (effectiveLimit <= 0) {
+      continue;
+    }
+    const candSeq = seq++;
+    if (heap.length < effectiveLimit) {
+      heap.push({ _id: doc._id, _score: score, seq: candSeq });
+      siftUpVectorHeap(heap, heap.length - 1);
+    } else {
+      const root = heap[0]!;
+      if (score > root._score) {
+        root._id = doc._id;
+        root._score = score;
+        root.seq = candSeq;
+        siftDownVectorHeap(heap, 0);
+      }
+    }
   }
 
-  scored.sort((a, b) => b._score - a._score);
-  const effectiveLimit = limit ?? 10;
-  if (effectiveLimit <= 0) {
+  if (effectiveLimit <= 0 || heap.length === 0) {
     return [];
   }
-  return scored.slice(0, effectiveLimit);
+  heap.sort((a, b) => b._score - a._score || a.seq - b.seq);
+  const out = new Array<VectorSearchResult>(heap.length);
+  for (let i = 0; i < heap.length; i++) {
+    const item = heap[i]!;
+    out[i] = { _id: item._id, _score: item._score };
+  }
+  return out;
 }

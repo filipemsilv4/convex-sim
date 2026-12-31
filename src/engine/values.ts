@@ -408,6 +408,310 @@ const stringifyJson = JSON.stringify;
 const MAX_SHAPE_NODES = 2048;
 const MAX_SHAPE_KEYS = 128;
 
+export const OVERFLOW_CLONE_SLOT = 63;
+
+export function packSizeAndSlot(size: number, slot: number): number {
+  return size <= 0x1ffffff ? (size << 6) | slot : size * 64 + slot;
+}
+
+export function unpackEntrySize(sizeAndSlot: number): number {
+  return sizeAndSlot <= 0x7fffffff
+    ? sizeAndSlot >>> 6
+    : RawMath.floor(sizeAndSlot / 64);
+}
+
+export function unpackEntrySlot(sizeAndSlot: number): number {
+  return sizeAndSlot & 63;
+}
+
+export function cloneDocObjectSharded(
+  src: StoredDocument,
+  slot: number,
+): Record<string, unknown> {
+  switch (slot) {
+    case 0: return { ...src };
+    case 1: return { ...src };
+    case 2: return { ...src };
+    case 3: return { ...src };
+    case 4: return { ...src };
+    case 5: return { ...src };
+    case 6: return { ...src };
+    case 7: return { ...src };
+    case 8: return { ...src };
+    case 9: return { ...src };
+    case 10: return { ...src };
+    case 11: return { ...src };
+    case 12: return { ...src };
+    case 13: return { ...src };
+    case 14: return { ...src };
+    case 15: return { ...src };
+    case 16: return { ...src };
+    case 17: return { ...src };
+    case 18: return { ...src };
+    case 19: return { ...src };
+    case 20: return { ...src };
+    case 21: return { ...src };
+    case 22: return { ...src };
+    case 23: return { ...src };
+    case 24: return { ...src };
+    case 25: return { ...src };
+    case 26: return { ...src };
+    case 27: return { ...src };
+    case 28: return { ...src };
+    case 29: return { ...src };
+    case 30: return { ...src };
+    case 31: return { ...src };
+    case 32: return { ...src };
+    case 33: return { ...src };
+    case 34: return { ...src };
+    case 35: return { ...src };
+    case 36: return { ...src };
+    case 37: return { ...src };
+    case 38: return { ...src };
+    case 39: return { ...src };
+    case 40: return { ...src };
+    case 41: return { ...src };
+    case 42: return { ...src };
+    case 43: return { ...src };
+    case 44: return { ...src };
+    case 45: return { ...src };
+    case 46: return { ...src };
+    case 47: return { ...src };
+    case 48: return { ...src };
+    case 49: return { ...src };
+    case 50: return { ...src };
+    case 51: return { ...src };
+    case 52: return { ...src };
+    case 53: return { ...src };
+    case 54: return { ...src };
+    case 55: return { ...src };
+    case 56: return { ...src };
+    case 57: return { ...src };
+    case 58: return { ...src };
+    case 59: return { ...src };
+    case 60: return { ...src };
+    case 61: return { ...src };
+    case 62: return { ...src };
+    default: return { ...src };
+  }
+}
+
+function cloneTemplateSharded(
+  src: Record<string, unknown>,
+  slot: number,
+): Record<string, unknown> {
+  switch (slot) {
+    case 0: return { ...src };
+    case 1: return { ...src };
+    case 2: return { ...src };
+    case 3: return { ...src };
+    case 4: return { ...src };
+    case 5: return { ...src };
+    case 6: return { ...src };
+    case 7: return { ...src };
+    case 8: return { ...src };
+    case 9: return { ...src };
+    case 10: return { ...src };
+    case 11: return { ...src };
+    case 12: return { ...src };
+    case 13: return { ...src };
+    case 14: return { ...src };
+    case 15: return { ...src };
+    case 16: return { ...src };
+    case 17: return { ...src };
+    case 18: return { ...src };
+    case 19: return { ...src };
+    case 20: return { ...src };
+    case 21: return { ...src };
+    case 22: return { ...src };
+    case 23: return { ...src };
+    case 24: return { ...src };
+    case 25: return { ...src };
+    case 26: return { ...src };
+    case 27: return { ...src };
+    case 28: return { ...src };
+    case 29: return { ...src };
+    case 30: return { ...src };
+    case 31: return { ...src };
+    case 32: return { ...src };
+    case 33: return { ...src };
+    case 34: return { ...src };
+    case 35: return { ...src };
+    case 36: return { ...src };
+    case 37: return { ...src };
+    case 38: return { ...src };
+    case 39: return { ...src };
+    case 40: return { ...src };
+    case 41: return { ...src };
+    case 42: return { ...src };
+    case 43: return { ...src };
+    case 44: return { ...src };
+    case 45: return { ...src };
+    case 46: return { ...src };
+    case 47: return { ...src };
+    case 48: return { ...src };
+    case 49: return { ...src };
+    case 50: return { ...src };
+    case 51: return { ...src };
+    case 52: return { ...src };
+    case 53: return { ...src };
+    case 54: return { ...src };
+    case 55: return { ...src };
+    case 56: return { ...src };
+    case 57: return { ...src };
+    case 58: return { ...src };
+    case 59: return { ...src };
+    case 60: return { ...src };
+    case 61: return { ...src };
+    case 62: return { ...src };
+    default: return { ...src };
+  }
+}
+
+export function cloneBuildDocTemplateSharded(
+  src: StoredDocument,
+  slot: number,
+): Record<string, unknown> {
+  switch (slot) {
+    case 0: return { ...src };
+    case 1: return { ...src };
+    case 2: return { ...src };
+    case 3: return { ...src };
+    case 4: return { ...src };
+    case 5: return { ...src };
+    case 6: return { ...src };
+    case 7: return { ...src };
+    case 8: return { ...src };
+    case 9: return { ...src };
+    case 10: return { ...src };
+    case 11: return { ...src };
+    case 12: return { ...src };
+    case 13: return { ...src };
+    case 14: return { ...src };
+    case 15: return { ...src };
+    case 16: return { ...src };
+    case 17: return { ...src };
+    case 18: return { ...src };
+    case 19: return { ...src };
+    case 20: return { ...src };
+    case 21: return { ...src };
+    case 22: return { ...src };
+    case 23: return { ...src };
+    case 24: return { ...src };
+    case 25: return { ...src };
+    case 26: return { ...src };
+    case 27: return { ...src };
+    case 28: return { ...src };
+    case 29: return { ...src };
+    case 30: return { ...src };
+    case 31: return { ...src };
+    case 32: return { ...src };
+    case 33: return { ...src };
+    case 34: return { ...src };
+    case 35: return { ...src };
+    case 36: return { ...src };
+    case 37: return { ...src };
+    case 38: return { ...src };
+    case 39: return { ...src };
+    case 40: return { ...src };
+    case 41: return { ...src };
+    case 42: return { ...src };
+    case 43: return { ...src };
+    case 44: return { ...src };
+    case 45: return { ...src };
+    case 46: return { ...src };
+    case 47: return { ...src };
+    case 48: return { ...src };
+    case 49: return { ...src };
+    case 50: return { ...src };
+    case 51: return { ...src };
+    case 52: return { ...src };
+    case 53: return { ...src };
+    case 54: return { ...src };
+    case 55: return { ...src };
+    case 56: return { ...src };
+    case 57: return { ...src };
+    case 58: return { ...src };
+    case 59: return { ...src };
+    case 60: return { ...src };
+    case 61: return { ...src };
+    case 62: return { ...src };
+    default: return { ...src };
+  }
+}
+
+function cloneNestedSharded(
+  src: Record<string, unknown>,
+  slot: number,
+): Record<string, unknown> {
+  switch (slot) {
+    case 0: return { ...src };
+    case 1: return { ...src };
+    case 2: return { ...src };
+    case 3: return { ...src };
+    case 4: return { ...src };
+    case 5: return { ...src };
+    case 6: return { ...src };
+    case 7: return { ...src };
+    case 8: return { ...src };
+    case 9: return { ...src };
+    case 10: return { ...src };
+    case 11: return { ...src };
+    case 12: return { ...src };
+    case 13: return { ...src };
+    case 14: return { ...src };
+    case 15: return { ...src };
+    case 16: return { ...src };
+    case 17: return { ...src };
+    case 18: return { ...src };
+    case 19: return { ...src };
+    case 20: return { ...src };
+    case 21: return { ...src };
+    case 22: return { ...src };
+    case 23: return { ...src };
+    case 24: return { ...src };
+    case 25: return { ...src };
+    case 26: return { ...src };
+    case 27: return { ...src };
+    case 28: return { ...src };
+    case 29: return { ...src };
+    case 30: return { ...src };
+    case 31: return { ...src };
+    case 32: return { ...src };
+    case 33: return { ...src };
+    case 34: return { ...src };
+    case 35: return { ...src };
+    case 36: return { ...src };
+    case 37: return { ...src };
+    case 38: return { ...src };
+    case 39: return { ...src };
+    case 40: return { ...src };
+    case 41: return { ...src };
+    case 42: return { ...src };
+    case 43: return { ...src };
+    case 44: return { ...src };
+    case 45: return { ...src };
+    case 46: return { ...src };
+    case 47: return { ...src };
+    case 48: return { ...src };
+    case 49: return { ...src };
+    case 50: return { ...src };
+    case 51: return { ...src };
+    case 52: return { ...src };
+    case 53: return { ...src };
+    case 54: return { ...src };
+    case 55: return { ...src };
+    case 56: return { ...src };
+    case 57: return { ...src };
+    case 58: return { ...src };
+    case 59: return { ...src };
+    case 60: return { ...src };
+    case 61: return { ...src };
+    case 62: return { ...src };
+    default: return { ...src };
+  }
+}
+
 export interface KeyShape {
   readonly keys: readonly string[];
   readonly sortedKeys: readonly string[];
@@ -416,7 +720,9 @@ export interface KeyShape {
   readonly hasSystemKeys: boolean;
   readonly allKeysAfterId: boolean;
   readonly isAlreadySorted: boolean;
+  readonly cloneSlot: number;
   docTemplate: StoredDocument | null;
+  docCloneSlot: number;
   docKeyBytes: number;
   userKeys: readonly string[] | null;
 }
@@ -441,6 +747,8 @@ function makeShapeNode(depth: number): ShapeNode {
 
 const SHAPE_ROOT = makeShapeNode(0);
 let shapeNodeCount = 0;
+let nextKeyShapeSeq = 0;
+let nextDocTemplateSeq = 0;
 
 function isShapeTrieKey(k: string): boolean {
   const len = k.length;
@@ -531,6 +839,8 @@ function materializeKeyShape(
     return null;
   }
   const allKeysAfterId = count === 0 || sorted[0]! > "_id";
+  const shapeSeq = nextKeyShapeSeq++;
+  const cloneSlot = shapeSeq >= 252 ? OVERFLOW_CLONE_SLOT : shapeSeq >> 2;
   const shape: KeyShape = {
     keys,
     sortedKeys: sorted,
@@ -539,7 +849,9 @@ function materializeKeyShape(
     hasSystemKeys,
     allKeysAfterId,
     isAlreadySorted,
+    cloneSlot,
     docTemplate: null,
+    docCloneSlot: OVERFLOW_CLONE_SLOT,
     docKeyBytes: 0,
     userKeys: null,
   };
@@ -586,8 +898,10 @@ export function getDocTemplate(shape: KeyShape): StoredDocument {
   const all = userKeys.concat(["_creationTime", "_id"]);
   sortKeys(all);
   const tpl = buildNullTemplate(all) as StoredDocument;
+  const docSeq = nextDocTemplateSeq++;
   shape.userKeys = userKeys;
   shape.docKeyBytes = docKeyBytes;
+  shape.docCloneSlot = docSeq >= 252 ? OVERFLOW_CLONE_SLOT : docSeq >> 2;
   shape.docTemplate = tpl;
   return tpl;
 }
@@ -1136,7 +1450,7 @@ function normalizeInner(
     if (allValidFast && node !== null) {
       const shape = node.shape ?? materializeKeyShape(node, keysBuf, count);
       if (shape !== null) {
-        const out: Record<string, unknown> = { ...shape.sortedTemplate };
+        const out = cloneTemplateSharded(shape.sortedTemplate, shape.cloneSlot);
         for (let i = 0; i < count; i++) {
           out[keysBuf[i]!] = valsBuf[i];
           if (holdsScratch) {
@@ -1543,27 +1857,27 @@ export function normalizeValueWithFlags(
   return { value: normalized, hadPending: lastNormalizeMeta.hadPending };
 }
 
-function cloneNested(value: unknown): unknown {
+function cloneNested(value: unknown, slot: number): unknown {
   if (value === null || typeof value !== "object") {
     return value;
   }
   const proto = rawGetPrototypeOf(value);
   if (proto === rawObjectProto && !hasEnumerableObjectProtoKeys()) {
-    const out: Record<string, unknown> = {
-      ...(value as Record<string, unknown>),
-    };
+    const out = cloneNestedSharded(value as Record<string, unknown>, slot);
+    let fieldIdx = 0;
     for (const k in out) {
       const v = out[k];
       if (v !== null && typeof v === "object") {
-        setOwnProp(out, k, cloneNested(v));
+        setOwnProp(out, k, cloneNested(v, (slot + fieldIdx + 1) & 63));
       }
+      fieldIdx += 1;
     }
     return out;
   }
-  return cloneConvexValue(value);
+  return cloneConvexValue(value, slot);
 }
 
-function cloneConvexValue<T>(value: T): T {
+function cloneConvexValue<T>(value: T, slot = OVERFLOW_CLONE_SLOT): T {
   if (value === null || value === undefined) {
     return value;
   }
@@ -1582,14 +1896,18 @@ function cloneConvexValue<T>(value: T): T {
       const src = value as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       const checkOwn = proto !== null && hasEnumerableObjectProtoKeys();
+      let fieldIdx = 0;
       for (const k in src) {
         if (!checkOwn || rawHasOwn.call(src, k)) {
           const v = src[k];
           setOwnProp(
             out,
             k,
-            v !== null && typeof v === "object" ? cloneNested(v) : v,
+            v !== null && typeof v === "object"
+              ? cloneNested(v, (slot + fieldIdx + 1) & 63)
+              : v,
           );
+          fieldIdx += 1;
         }
       }
       return out as unknown as T;
@@ -1599,7 +1917,7 @@ function cloneConvexValue<T>(value: T): T {
       const out = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const v = value[i];
-        out[i] = v !== null && typeof v === "object" ? cloneNested(v) : v;
+        out[i] = v !== null && typeof v === "object" ? cloneNested(v, slot) : v;
       }
       return out as unknown as T;
     }
@@ -1614,12 +1932,13 @@ function cloneConvexValue<T>(value: T): T {
 }
 
 export function cloneDocEntry(entry: DocEntry): StoredDocument {
-  const copy: Record<string, unknown> = { ...entry.doc };
+  const docSlot = unpackEntrySlot(entry.sizeAndSlot);
+  const copy = cloneDocObjectSharded(entry.doc, docSlot);
   const nestedKeys = entry.nestedKeys;
   if (nestedKeys !== null) {
     for (let i = 0; i < nestedKeys.length; i++) {
       const k = nestedKeys[i]!;
-      setOwnProp(copy, k, cloneNested(copy[k]));
+      setOwnProp(copy, k, cloneNested(copy[k], (docSlot + i) & 63));
     }
   }
   return copy as StoredDocument;
@@ -1671,6 +1990,7 @@ export function internNestedKeys(
 export function buildDocEntry(
   doc: StoredDocument,
   knownSize?: number,
+  knownSlot = OVERFLOW_CLONE_SLOT,
 ): DocEntry {
   let nestedKeys: string[] | null = null;
   const checkOwn = hasEnumerableObjectProtoKeys();
@@ -1685,9 +2005,10 @@ export function buildDocEntry(
       }
     }
   }
+  const size = knownSize !== undefined ? knownSize : computeConvexValueSize(doc);
   return {
     doc,
-    size: knownSize !== undefined ? knownSize : computeConvexValueSize(doc),
+    sizeAndSlot: packSizeAndSlot(size, knownSlot),
     nestedKeys: internNestedKeys(nestedKeys),
   };
 }
@@ -1702,7 +2023,7 @@ export function substituteCommitTsEntry(
   }
   return {
     doc: nextDoc,
-    size: entry.size,
+    sizeAndSlot: entry.sizeAndSlot,
     nestedKeys: entry.nestedKeys,
   };
 }

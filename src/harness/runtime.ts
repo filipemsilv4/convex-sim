@@ -53,7 +53,12 @@ import {
 } from "convex/server";
 import { convexToJson, jsonToConvex, type Value } from "convex/values";
 import { PersistentDatabase, type TxFrame } from "../engine/database.js";
-import { rawDefineProperty, rawHasOwn, rawKeys } from "../engine/intrinsics.js";
+import {
+  RawMath,
+  rawDefineProperty,
+  rawHasOwn,
+  rawKeys,
+} from "../engine/intrinsics.js";
 import { OccConflictError, detectOccConflict } from "../engine/occ.js";
 import {
   TransactionMetricsTracker,
@@ -93,6 +98,7 @@ import {
   checkConvexProxyForUdf,
   createActionGlobalOverrides,
   createTransactionGlobalOverrides,
+  ensureComponentDb,
   ensureGlobalProxy,
   findActiveNestedLock,
   findNestedLock,
@@ -130,11 +136,13 @@ import {
   type FastRuntimeHooks,
 } from "./fastCtx.js";
 import {
+  EMPTY_SCHEDULER_SNAPSHOT,
   Scheduler,
   abandonAllGlobalScheduledFunctions,
   cancelAllGlobalScheduledFunctions,
   getGlobalScheduleEpoch,
   globalScheduledFailureListeners,
+  isEmptySchedulerSnapshot,
   listGlobalUnfinishedScheduledFunctions,
   settleAllGlobalScheduledFunctions,
   type ScheduledFunctionFailureEvent,
@@ -332,6 +340,10 @@ export class TransactionManager {
     this._limitsConfig = limitsConfig;
   }
 
+  get layerDepth(): number {
+    return this._layers.length;
+  }
+
   getLimitsConfig(): Partial<TransactionMetrics> | boolean {
     return this._limitsConfig;
   }
@@ -380,7 +392,7 @@ export class TransactionManager {
 
   private _initRootEpochState(): void {
     this._txEpoch += 1;
-    this._udfTime = Math.max(
+    this._udfTime = RawMath.max(
       virtualNow(this._convexGlobal),
       Number((this._lastCommitTs + 999_999n) / 1_000_000n),
     );
@@ -415,11 +427,11 @@ export class TransactionManager {
 
     if (this._occMode && this._stashedWrites === null) {
       for (const comp of this._convexGlobal.components.values()) {
-        this._openComponentLayersTo(comp.db, depth, true);
+        this._openComponentLayersTo(ensureComponentDb(comp), depth, true);
       }
     }
 
-    (this._convexGlobal.scheduler as Scheduler).startTransaction();
+    (this._convexGlobal.schedulerOrNull as Scheduler | null)?.startTransaction();
     this._metricsTracker?.startTransaction(transactionLimits);
     return layer;
   }
@@ -635,7 +647,7 @@ export class TransactionManager {
 
   allocateCommitTs(): bigint {
     const nowNanos =
-      BigInt(Math.trunc(virtualNow(this._convexGlobal))) * 1_000_000n;
+      BigInt(RawMath.trunc(virtualNow(this._convexGlobal))) * 1_000_000n;
     const commitTs =
       nowNanos > this._lastCommitTs ? nowNanos : this._lastCommitTs + 1n;
     this._lastCommitTs = commitTs;
@@ -688,7 +700,7 @@ export class TransactionManager {
       }
     }
     this._metricsTracker?.rollback();
-    (this._convexGlobal.scheduler as Scheduler).rollback();
+    (this._convexGlobal.schedulerOrNull as Scheduler | null)?.rollback();
   }
 
   private _unwindLayersAbove(targetDepth: number): void {
@@ -749,7 +761,7 @@ export class TransactionManager {
           }
         }
         this._metricsTracker?.commit();
-        (this._convexGlobal.scheduler as Scheduler).commit(false);
+        (this._convexGlobal.schedulerOrNull as Scheduler | null)?.commit(false);
         return commitTs;
       } catch (err) {
         this._stashedWrites = null;
@@ -782,7 +794,7 @@ export class TransactionManager {
       }
     }
     this._metricsTracker?.commit();
-    (this._convexGlobal.scheduler as Scheduler).commit(true);
+    (this._convexGlobal.schedulerOrNull as Scheduler | null)?.commit(true);
     return null;
   }
 
@@ -846,6 +858,7 @@ export class TransactionManager {
       const deltasByComponent = new Map<string, OccWriteDelta>();
       for (const [path, comp] of this._convexGlobal.components) {
         const db = comp.db;
+        if (db === null) continue;
         const intervals = db.consumeOccReadIntervals();
         if (intervals.length > 0) {
           readIntervalsByComponent.set(path, intervals);
@@ -862,9 +875,11 @@ export class TransactionManager {
           this._componentLayerDepth?.delete(db);
         }
       }
-      const { jobs: stagedJobs, cancels: stagedCancels } = (
-        this._convexGlobal.scheduler as Scheduler
-      ).extractAndRollbackTopLayer();
+      const sched = this._convexGlobal.schedulerOrNull as Scheduler | null;
+      const { jobs: stagedJobs, cancels: stagedCancels } =
+        sched !== null
+          ? sched.extractAndRollbackTopLayer()
+          : { jobs: [], cancels: [] };
       this._metricsTracker?.rollback();
       return {
         readIntervalsByComponent,
@@ -897,8 +912,10 @@ export class TransactionManager {
 
   private _endTransaction(releaseLock: boolean): void {
     for (const comp of this._convexGlobal.components.values()) {
-      comp.db.clearQueryResults();
-      comp.db.clearOccState();
+      if (comp.db !== null) {
+        comp.db.clearQueryResults();
+        comp.db.clearOccState();
+      }
     }
     this._txEpoch += 1;
     this._udfTime = null;
@@ -1510,7 +1527,6 @@ export type TestConvexSim<SchemaDef extends SchemaDefinition<any, boolean>> =
 class RuntimeHooks implements FastRuntimeHooks {
   readonly _global: ConvexGlobalImpl;
   readonly _tm: TransactionManager;
-  readonly _scheduler: Scheduler;
   readonly _auth: AuthFake;
   readonly _requestOptions: RequestOptions;
 
@@ -1521,7 +1537,6 @@ class RuntimeHooks implements FastRuntimeHooks {
   ) {
     this._global = convexGlobal;
     this._tm = convexGlobal.transactionManager;
-    this._scheduler = convexGlobal.scheduler;
     this._auth = auth;
     this._requestOptions = requestOptions;
   }
@@ -1666,10 +1681,9 @@ class RuntimeHooks implements FastRuntimeHooks {
             depth: parentCtx ? parentCtx.depth + 1 : 0,
           };
     const reqMeta = this._requestMetadataForExecution(fromTopLevel);
-    const db = getComponentInfoFrom(
-      convexGlobal,
-      functionPath.componentPath,
-    ).db;
+    const db = ensureComponentDb(
+      getComponentInfoFrom(convexGlobal, functionPath.componentPath),
+    );
 
     const layer = await tm.beginLayer(
       parentLayer,
@@ -1853,10 +1867,9 @@ class RuntimeHooks implements FastRuntimeHooks {
       depth: parentCtx ? parentCtx.depth + 1 : 0,
     };
     const reqMeta = this._requestMetadataForExecution(fromTopLevel);
-    const db = getComponentInfoFrom(
-      convexGlobal,
-      functionPath.componentPath,
-    ).db;
+    const db = ensureComponentDb(
+      getComponentInfoFrom(convexGlobal, functionPath.componentPath),
+    );
 
     const useSyscallCtx = checkConvexProxyForUdf();
     const frameOpts = {
@@ -1985,10 +1998,9 @@ class RuntimeHooks implements FastRuntimeHooks {
       depth: 0,
     };
     const reqMeta = this._requestMetadataForExecution(true);
-    const db = getComponentInfoFrom(
-      convexGlobal,
-      functionPath.componentPath,
-    ).db;
+    const db = ensureComponentDb(
+      getComponentInfoFrom(convexGlobal, functionPath.componentPath),
+    );
 
     let useSyscallCtx = false;
     try {
@@ -2074,11 +2086,11 @@ class RuntimeHooks implements FastRuntimeHooks {
     }
     this._tm.ensureComponentWritable(db, layer);
     db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
-    this._scheduler.stageCancel(id);
+    this._global.ensureScheduler().stageCancel(id);
   }
 
   getDb(componentPath = getCurrentComponentPath()): PersistentDatabase {
-    return getComponentInfoFrom(this._global, componentPath).db;
+    return ensureComponentDb(getComponentInfoFrom(this._global, componentPath));
   }
 
   getComponentInfo(componentPath: string): ComponentInfo {
@@ -2410,7 +2422,7 @@ class RuntimeHooks implements FastRuntimeHooks {
       this._tm.getTime(),
       this._global.sharedCounters,
     );
-    this._scheduler.stageJob({
+    this._global.ensureScheduler().stageJob({
       jobId,
       componentPath,
       functionPath,
@@ -2582,7 +2594,9 @@ class RuntimeHooks implements FastRuntimeHooks {
       depth: 0,
     };
     const reqMeta = this._requestMetadataForExecution(true);
-    const db = getComponentInfoFrom(convexGlobal, componentPath).db;
+    const db = ensureComponentDb(
+      getComponentInfoFrom(convexGlobal, componentPath),
+    );
     const parentFrame = getCurrentFrame();
     const frameOpts = {
       convexGlobal,
@@ -2665,7 +2679,9 @@ async function executeScheduledJob(
     },
     async () => {
       if (convexGlobal._disposed) return;
-      const db = getComponentInfoFrom(convexGlobal, job.componentPath).db;
+      const db = ensureComponentDb(
+        getComponentInfoFrom(convexGlobal, job.componentPath),
+      );
       const canceled = await jobHooks.runInComponent(
         job.componentPath,
         async () => {
@@ -2769,7 +2785,8 @@ function forkFromInternalSnapshot<DataModel extends GenericDataModel>(
   const components = new Map<string, ComponentInfo>();
   for (const [path, compSnap] of internal.componentSnapshots) {
     components.set(path, {
-      db: PersistentDatabase.fromSnapshot(compSnap),
+      db: null,
+      snapshot: compSnap,
       modules: internal.componentModules.get(path)!,
     });
   }
@@ -2778,14 +2795,20 @@ function forkFromInternalSnapshot<DataModel extends GenericDataModel>(
     internal.limitsConfig,
     autoArm,
     {
-      nextDocIds: new Map(internal.sharedCounters.nextDocIds),
+      nextDocIds: internal.sharedCounters.nextDocIds,
+      nextDocIdsShared: true,
+      overlayTable: null,
       lastCreationTime: internal.sharedCounters.lastCreationTime,
     },
     internal.clockOffsetMs,
     internal.lastCommitTs,
     internal.deploymentJwtKey,
   );
-  forkedGlobal.scheduler.restore(internal.pendingJobsSnapshot, autoArm);
+  if (!isEmptySchedulerSnapshot(internal.pendingJobsSnapshot)) {
+    forkedGlobal
+      .ensureScheduler()
+      .restore(internal.pendingJobsSnapshot, autoArm);
+  }
   return createRootAccessor<DataModel>(forkedGlobal, forkedGlobal.defaultHooks);
 }
 
@@ -2797,16 +2820,23 @@ async function runRaceOrderLocked<DataModel extends GenericDataModel>(
   throwOnConflict: boolean,
 ): Promise<RaceOrderResult> {
   const targetTm = targetGlobal.transactionManager;
-  const targetScheduler = targetGlobal.scheduler;
 
   const s0Components = new Map<string, ComponentDbSnapshot>();
   for (const [path, comp] of targetGlobal.components) {
-    s0Components.set(path, comp.db.snapshot());
+    s0Components.set(
+      path,
+      comp.db !== null ? comp.db.snapshot() : comp.snapshot!,
+    );
   }
 
   const restoreAllToS0 = () => {
     for (const [path, snap] of s0Components) {
-      targetGlobal.components.get(path)!.db.restore(snap);
+      const comp = targetGlobal.components.get(path)!;
+      if (comp.db !== null) {
+        comp.db.restore(snap);
+      } else {
+        comp.snapshot = snap;
+      }
     }
   };
 
@@ -2861,7 +2891,7 @@ async function runRaceOrderLocked<DataModel extends GenericDataModel>(
       for (const [compPath, readIntervals] of trial.readIntervalsByComponent) {
         const written = committedWriteEntriesByComponent.get(compPath);
         if (written === undefined || written.length === 0) continue;
-        const compDb = targetGlobal.components.get(compPath)!.db;
+        const compDb = ensureComponentDb(targetGlobal.components.get(compPath)!);
         const found = detectOccConflict(compDb, readIntervals, written);
         if (found !== null) {
           conflictDetails = found;
@@ -2882,7 +2912,7 @@ async function runRaceOrderLocked<DataModel extends GenericDataModel>(
 
     const commitTs = targetTm.allocateCommitTs();
     for (const [compPath, delta] of trial.deltasByComponent) {
-      const compDb = targetGlobal.components.get(compPath)!.db;
+      const compDb = ensureComponentDb(targetGlobal.components.get(compPath)!);
       compDb.applyRebasedDelta(delta, commitTs);
       let bucket = committedWriteEntriesByComponent.get(compPath);
       if (bucket === undefined) {
@@ -2903,7 +2933,11 @@ async function runRaceOrderLocked<DataModel extends GenericDataModel>(
         });
       }
     }
-    targetScheduler.commitExternalJobs(trial.stagedJobs, trial.stagedCancels);
+    if (trial.stagedJobs.length > 0 || trial.stagedCancels.length > 0) {
+      targetGlobal
+        .ensureScheduler()
+        .commitExternalJobs(trial.stagedJobs, trial.stagedCancels);
+    }
     const finalResult = substituteCommitTs(trial.rawResult, commitTs);
     committed.push({ index: trial.originalIndex, result: finalResult });
     results[trial.originalIndex] = {
@@ -2918,7 +2952,8 @@ async function runRaceOrderLocked<DataModel extends GenericDataModel>(
 class ConvexGlobalImpl implements ConvexGlobal {
   components: Map<string, ComponentInfo>;
   transactionManager: TransactionManager;
-  scheduler: Scheduler;
+  #scheduler: Scheduler | null = null;
+  #autoArmScheduler: boolean;
   deploymentJwtKey: Promise<DeploymentJwtKey> | null;
   sharedCounters: SharedCounters;
   _clockOffsetMs: number;
@@ -2944,11 +2979,11 @@ class ConvexGlobalImpl implements ConvexGlobal {
     this.deploymentJwtKey = deploymentJwtKey;
     this.sharedCounters = sharedCounters;
     this._clockOffsetMs = clockOffsetMs;
+    this.#autoArmScheduler = autoArmScheduler;
 
     const tm = new TransactionManager(this, limitsConfig);
     tm.setLastCommitTs(lastCommitTs);
     this.transactionManager = tm;
-    this.scheduler = new Scheduler(this, autoArmScheduler, executeScheduledJob);
     this.defaultHooks = new RuntimeHooks(
       this,
       DEFAULT_AUTH_FAKE,
@@ -2956,6 +2991,26 @@ class ConvexGlobalImpl implements ConvexGlobal {
     );
 
     ensureGlobalProxy();
+  }
+
+  get schedulerOrNull(): Scheduler | null {
+    return this.#scheduler;
+  }
+
+  ensureScheduler(): Scheduler {
+    if (this.#scheduler === null) {
+      const sched = new Scheduler(
+        this,
+        this.#autoArmScheduler,
+        executeScheduledJob,
+      );
+      const depth = this.transactionManager.layerDepth;
+      if (depth > 0) {
+        sched.syncTransactionDepth(depth);
+      }
+      this.#scheduler = sched;
+    }
+    return this.#scheduler;
   }
 
   #ensureSyscallBridge() {
@@ -2993,19 +3048,36 @@ class ConvexGlobalImpl implements ConvexGlobal {
     const componentSnapshots = new Map<string, ComponentDbSnapshot>();
     const componentModules = new Map<string, ComponentInfo["modules"]>();
     for (const [path, comp] of this.components) {
-      componentSnapshots.set(path, comp.db.snapshot());
+      componentSnapshots.set(
+        path,
+        comp.db !== null ? comp.db.snapshot() : comp.snapshot!,
+      );
       componentModules.set(path, comp.modules);
     }
+
+    const sc = this.sharedCounters;
+    if (sc.overlayTable !== undefined && sc.overlayTable !== null) {
+      const cloned = new Map(sc.nextDocIds);
+      cloned.set(sc.overlayTable, sc.overlayNext!);
+      sc.nextDocIds = cloned;
+      sc.overlayTable = null;
+    }
+    sc.nextDocIdsShared = true;
 
     const internal: InternalWorldSnapshot = {
       componentSnapshots,
       componentModules,
-      pendingJobsSnapshot: this.scheduler.snapshot(),
+      pendingJobsSnapshot:
+        this.#scheduler !== null
+          ? this.#scheduler.snapshot()
+          : EMPTY_SCHEDULER_SNAPSHOT,
       clockOffsetMs: this._clockOffsetMs,
       lastCommitTs: this.transactionManager.getLastCommitTs(),
       sharedCounters: {
-        nextDocIds: new Map(this.sharedCounters.nextDocIds),
-        lastCreationTime: this.sharedCounters.lastCreationTime,
+        nextDocIds: sc.nextDocIds,
+        nextDocIdsShared: true,
+        overlayTable: null,
+        lastCreationTime: sc.lastCreationTime,
       },
       limitsConfig: this.transactionManager.getLimitsConfig(),
       deploymentJwtKey: this.deploymentJwtKey,
@@ -3027,7 +3099,7 @@ class ConvexGlobalImpl implements ConvexGlobal {
         "Cannot take a snapshot while a transaction is in progress.",
       );
     }
-    if (this.scheduler.anyFunctionsRunning()) {
+    if (this.#scheduler !== null && this.#scheduler.anyFunctionsRunning()) {
       throw new Error(
         "Cannot take a snapshot while scheduled functions are in progress.",
       );
@@ -3048,7 +3120,7 @@ class ConvexGlobalImpl implements ConvexGlobal {
         "Cannot restore a snapshot while a transaction is in progress.",
       );
     }
-    if (this.scheduler.anyFunctionsRunning()) {
+    if (this.#scheduler !== null && this.#scheduler.anyFunctionsRunning()) {
       throw new Error(
         "Cannot restore a snapshot while scheduled functions are in progress.",
       );
@@ -3061,8 +3133,8 @@ class ConvexGlobalImpl implements ConvexGlobal {
       );
     }
 
-    const wasArmed = this.scheduler.isArmed;
-    this.scheduler.disarmAllTimers();
+    const wasArmed = this.#scheduler !== null && this.#scheduler.isArmed;
+    this.#scheduler?.disarmAllTimers();
 
     for (const existingPath of Array.from(this.components.keys())) {
       if (!internal.componentSnapshots.has(existingPath)) {
@@ -3072,11 +3144,16 @@ class ConvexGlobalImpl implements ConvexGlobal {
     for (const [path, compSnap] of internal.componentSnapshots) {
       const existing = this.components.get(path);
       if (existing !== undefined) {
-        existing.db.restore(compSnap);
+        if (existing.db !== null) {
+          existing.db.restore(compSnap);
+        } else {
+          existing.snapshot = compSnap;
+        }
         existing.modules = internal.componentModules.get(path)!;
       } else {
         this.components.set(path, {
-          db: PersistentDatabase.fromSnapshot(compSnap),
+          db: null,
+          snapshot: compSnap,
           modules: internal.componentModules.get(path)!,
         });
       }
@@ -3086,28 +3163,39 @@ class ConvexGlobalImpl implements ConvexGlobal {
     this.transactionManager.setLastCommitTs(internal.lastCommitTs);
     this.transactionManager.setLimitsConfig(internal.limitsConfig);
     this.sharedCounters = {
-      nextDocIds: new Map(internal.sharedCounters.nextDocIds),
+      nextDocIds: internal.sharedCounters.nextDocIds,
+      nextDocIdsShared: true,
+      overlayTable: null,
       lastCreationTime: internal.sharedCounters.lastCreationTime,
     };
     this.deploymentJwtKey = internal.deploymentJwtKey;
-    this.scheduler.restore(
-      internal.pendingJobsSnapshot,
-      wasArmed || this.scheduler.autoArmScheduler,
-    );
+    if (
+      this.#scheduler !== null ||
+      !isEmptySchedulerSnapshot(internal.pendingJobsSnapshot)
+    ) {
+      this.ensureScheduler().restore(
+        internal.pendingJobsSnapshot,
+        wasArmed || this.#autoArmScheduler,
+      );
+    }
   }
 
   dispose(): void {
     this._disposed = true;
-    this.scheduler.dispose();
+    this.#scheduler?.dispose();
   }
 
   async asyncDispose(): Promise<void> {
-    if (!this._disposed && this.scheduler.anyFunctionsRunning()) {
+    if (
+      !this._disposed &&
+      this.#scheduler !== null &&
+      this.#scheduler.anyFunctionsRunning()
+    ) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
           runWithConvexGlobal(this, () =>
-            this.scheduler.finishInProgressScheduledFunctions(),
+            this.#scheduler!.finishInProgressScheduledFunctions(),
           ),
           new Promise<void>((resolve) => {
             timer = realSetTimeout(resolve, 500);
@@ -3268,6 +3356,7 @@ class ConvexGlobalImpl implements ConvexGlobal {
     }
     this.components.set(componentPath, {
       db: new PersistentDatabase(schema, componentPath),
+      snapshot: null,
       modules: moduleCache(glob),
     });
     return componentsGeneric()[componentPath] as unknown as ComponentApi;
@@ -3278,7 +3367,6 @@ function createAccessor<DataModel extends GenericDataModel>(
   convexGlobal: ConvexGlobalImpl,
   hooks: RuntimeHooks,
 ): TestConvexSimForDataModel<DataModel> {
-  const scheduler = convexGlobal.scheduler;
   const auth = hooks._auth;
   const requestOptions = hooks._requestOptions;
 
@@ -3301,16 +3389,21 @@ function createAccessor<DataModel extends GenericDataModel>(
       handler: (ctx: any) => Promise<Output>,
     ): Promise<Output> => hooks.runInComponent<Output>(componentPath, handler, true),
     fetch: (path: string, init?: RequestInit) => hooks.fetch(path, init),
-    finishInProgressScheduledFunctions: () =>
-      runWithConvexGlobal(convexGlobal, () =>
-        scheduler.finishInProgressScheduledFunctions(),
-      ),
+    finishInProgressScheduledFunctions: () => {
+      const sched = convexGlobal.schedulerOrNull;
+      if (sched === null) return Promise.resolve();
+      return runWithConvexGlobal(convexGlobal, () =>
+        sched.finishInProgressScheduledFunctions(),
+      );
+    },
     finishAllScheduledFunctions: (
       advanceTimers: () => void,
       maxIterations?: number,
     ) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.finishAllScheduledFunctions(advanceTimers, maxIterations),
+        convexGlobal
+          .ensureScheduler()
+          .finishAllScheduledFunctions(advanceTimers, maxIterations),
       ),
     jwks: () =>
       runWithConvexGlobal(convexGlobal, () => deploymentJwks(convexGlobal)),
@@ -3341,11 +3434,11 @@ function createAccessor<DataModel extends GenericDataModel>(
       ),
     advanceTime: (ms: number, options?: { maxSteps?: number }) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.advanceTime(ms, options),
+        convexGlobal.ensureScheduler().advanceTime(ms, options),
       ),
     drainScheduled: (options?: { maxSteps?: number }) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.drainScheduled(options),
+        convexGlobal.ensureScheduler().drainScheduled(options),
       ),
     snapshot: () => convexGlobal.takeSnapshot<DataModel>(),
     restore: (snap: WorldSnapshot<DataModel>) =>
@@ -3369,7 +3462,6 @@ function createRootAccessor<DataModel extends GenericDataModel>(
   convexGlobal: ConvexGlobalImpl,
   hooks: RuntimeHooks,
 ): TestConvexSimRoot<DataModel> {
-  const scheduler = convexGlobal.scheduler;
   const auth = hooks._auth;
   const requestOptions = hooks._requestOptions;
 
@@ -3392,16 +3484,21 @@ function createRootAccessor<DataModel extends GenericDataModel>(
       handler: (ctx: any) => Promise<Output>,
     ): Promise<Output> => hooks.runInComponent<Output>(componentPath, handler, true),
     fetch: (path: string, init?: RequestInit) => hooks.fetch(path, init),
-    finishInProgressScheduledFunctions: () =>
-      runWithConvexGlobal(convexGlobal, () =>
-        scheduler.finishInProgressScheduledFunctions(),
-      ),
+    finishInProgressScheduledFunctions: () => {
+      const sched = convexGlobal.schedulerOrNull;
+      if (sched === null) return Promise.resolve();
+      return runWithConvexGlobal(convexGlobal, () =>
+        sched.finishInProgressScheduledFunctions(),
+      );
+    },
     finishAllScheduledFunctions: (
       advanceTimers: () => void,
       maxIterations?: number,
     ) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.finishAllScheduledFunctions(advanceTimers, maxIterations),
+        convexGlobal
+          .ensureScheduler()
+          .finishAllScheduledFunctions(advanceTimers, maxIterations),
       ),
     jwks: () =>
       runWithConvexGlobal(convexGlobal, () => deploymentJwks(convexGlobal)),
@@ -3432,11 +3529,11 @@ function createRootAccessor<DataModel extends GenericDataModel>(
       ),
     advanceTime: (ms: number, options?: { maxSteps?: number }) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.advanceTime(ms, options),
+        convexGlobal.ensureScheduler().advanceTime(ms, options),
       ),
     drainScheduled: (options?: { maxSteps?: number }) =>
       runWithConvexGlobal(convexGlobal, () =>
-        scheduler.drainScheduled(options),
+        convexGlobal.ensureScheduler().drainScheduled(options),
       ),
     snapshot: () => convexGlobal.takeSnapshot<DataModel>(),
     restore: (snap: WorldSnapshot<DataModel>) =>
@@ -3469,7 +3566,7 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
 ): TestConvexSim<SchemaDef> {
   const rootDb = new PersistentDatabase(schema ?? null, ROOT_COMPONENT_PATH);
   const components = new Map<string, ComponentInfo>([
-    [ROOT_COMPONENT_PATH, { db: rootDb, modules }],
+    [ROOT_COMPONENT_PATH, { db: rootDb, snapshot: null, modules }],
   ]);
   const convexGlobal = new ConvexGlobalImpl(
     components,
@@ -3606,16 +3703,22 @@ async function cancelInstanceScheduledFunctions(
   t: TestConvexForDataModel<any>,
 ): Promise<number> {
   const convexGlobal = getGlobalForAccessor(t);
-  const scheduler = convexGlobal.scheduler as Scheduler;
+  convexGlobal.schedulerOrNull?.abandonAll();
   const tm = convexGlobal.transactionManager as TransactionManager;
-  scheduler.abandonAll();
   let canceled = 0;
 
   await runWithConvexGlobal(convexGlobal, async () => {
     const layer = await tm.beginLayer(null, undefined, undefined, true);
     try {
       for (const comp of convexGlobal.components.values()) {
-        const cursor = comp.db.openQueryStream({
+        if (
+          comp.db === null &&
+          !comp.snapshot!.state.tables.has("_scheduled_functions")
+        ) {
+          continue;
+        }
+        const db = ensureComponentDb(comp);
+        const cursor = db.openQueryStream({
           source: {
             type: "FullTableScan",
             tableName: "_scheduled_functions",
@@ -3640,8 +3743,8 @@ async function cancelInstanceScheduledFunctions(
           cursor.close();
         }
         for (const id of toCancel) {
-          tm.ensureComponentWritable(comp.db, layer);
-          comp.db.patch("_scheduled_functions", id, {
+          tm.ensureComponentWritable(db, layer);
+          db.patch("_scheduled_functions", id, {
             state: { kind: "canceled" },
           });
           canceled += 1;
@@ -3685,7 +3788,20 @@ export async function settleScheduledFunctions(
     return;
   }
   const convexGlobal = getGlobalForAccessor(t);
-  const scheduler = convexGlobal.scheduler as Scheduler;
+  const scheduler = convexGlobal.schedulerOrNull;
+  if (scheduler === null) {
+    if (convexGlobal._disposed) {
+      throw new Error(
+        "drainScheduled: cannot drain scheduled functions on a disposed instance.",
+      );
+    }
+    if (convexGlobal.transactionManager.isInTransaction()) {
+      throw new Error(
+        "drainScheduled: cannot drain scheduled functions while a transaction is in progress.",
+      );
+    }
+    return;
+  }
   await runWithConvexGlobal(convexGlobal, async () => {
     await scheduler.finishInProgressScheduledFunctions();
     await scheduler.drainScheduled(options);
@@ -3705,7 +3821,7 @@ export function abandonScheduledFunctions(
     return;
   }
   const convexGlobal = getGlobalForAccessor(t);
-  (convexGlobal.scheduler as Scheduler).abandonAll();
+  convexGlobal.schedulerOrNull?.abandonAll();
 }
 
 export function unfinishedScheduledFunctions(): string[];
@@ -3721,7 +3837,14 @@ export function unfinishedScheduledFunctions(
   const convexGlobal = getGlobalForAccessor(t);
   const results: UnfinishedScheduledFunction[] = [];
   for (const [componentPath, comp] of convexGlobal.components) {
-    const cursor = comp.db.openQueryStream({
+    if (
+      comp.db === null &&
+      !comp.snapshot!.state.tables.has("_scheduled_functions")
+    ) {
+      continue;
+    }
+    const db = ensureComponentDb(comp);
+    const cursor = db.openQueryStream({
       source: {
         type: "FullTableScan",
         tableName: "_scheduled_functions",

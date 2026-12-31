@@ -9,6 +9,7 @@ import {
   unfinishedScheduledFunctions,
   type ScheduledFunctionFailureEvent,
 } from "../src/index.js";
+import { PersistentDatabase } from "../src/engine/database.js";
 import counterTest from "../convex/counter/test.js";
 
 const schema = defineSchema({
@@ -828,5 +829,143 @@ describe("Row-count-independent O(tables) snapshots, branching forks, restore, a
       forkUntouched!?.dispose();
       t.dispose();
     }
+  });
+
+  test("lazy component DBs and exact-size B+Tree copies survive fork-of-fork, restore, and t.race()", async () => {
+    const compSchema = defineSchema({
+      entries: defineTable({ key: v.string(), n: v.number() }).index("by_key", [
+        "key",
+      ]),
+    });
+    const rootSchema = defineSchema({
+      rootRows: defineTable({ k: v.string(), n: v.number() }).index("by_k", [
+        "k",
+      ]),
+    });
+    const emptyMods = { "./convex/_generated/api.js": async () => ({}) };
+
+    const base = convexTest(rootSchema, emptyMods);
+    base.registerComponent("compA", compSchema, emptyMods);
+    base.registerComponent("compB", compSchema, emptyMods);
+
+    let fork1: ReturnType<ReturnType<typeof base.snapshot>["fork"]> | null =
+      null;
+    let fork2: ReturnType<ReturnType<typeof base.snapshot>["fork"]> | null =
+      null;
+    try {
+      await base.run(async (ctx) => {
+        for (let i = 0; i < 80; i++) {
+          await ctx.db.insert("rootRows", {
+            k: `r-${String(i).padStart(3, "0")}`,
+            n: i,
+          });
+        }
+      });
+      await base.runInComponent("compA", async (ctx) => {
+        await ctx.db.insert("entries", { key: "a-seed", n: 10 });
+      });
+      await base.runInComponent("compB", async (ctx) => {
+        await ctx.db.insert("entries", { key: "b-seed", n: 20 });
+      });
+
+      const snap0 = base.snapshot();
+      fork1 = snap0.fork();
+
+      await fork1.run(async (ctx) => {
+        const existing = await ctx.db.query("rootRows").collect();
+        for (let i = 0; i < 40; i++) {
+          await ctx.db.delete(existing[i]!._id);
+        }
+        for (let i = 80; i < 120; i++) {
+          await ctx.db.insert("rootRows", {
+            k: `r-${String(i).padStart(3, "0")}`,
+            n: i,
+          });
+        }
+      });
+
+      const snap1 = fork1.snapshot();
+      fork2 = snap1.fork();
+
+      const compBInFork2 = await fork2.runInComponent("compB", (ctx) =>
+        ctx.db.query("entries").collect(),
+      );
+      expect(compBInFork2.map((e) => [e.key, e.n])).toEqual([["b-seed", 20]]);
+
+      const raceRes = await fork2.race([
+        async (ctx) => {
+          const rows = await ctx.db
+            .query("rootRows")
+            .withIndex("by_k", (q) => q.eq("k", "r-050"))
+            .collect();
+          if (rows[0]) {
+            await ctx.db.patch(rows[0]._id, { n: 500 });
+          }
+          return "racer1";
+        },
+        async (ctx) => {
+          const rows = await ctx.db
+            .query("rootRows")
+            .withIndex("by_k", (q) => q.eq("k", "r-050"))
+            .collect();
+          if (rows[0]) {
+            await ctx.db.patch(rows[0]._id, { n: 600 });
+          }
+          return "racer2";
+        },
+      ]);
+      expect(raceRes.committed).toHaveLength(1);
+      expect(raceRes.conflicts).toHaveLength(1);
+
+      fork2.restore(snap0);
+      const restoredRootCount = await fork2.query(
+        async (ctx) => (await ctx.db.query("rootRows").collect()).length,
+      );
+      expect(restoredRootCount).toBe(80);
+      const restoredCompA = await fork2.runInComponent("compA", (ctx) =>
+        ctx.db.query("entries").collect(),
+      );
+      expect(restoredCompA.map((e) => [e.key, e.n])).toEqual([["a-seed", 10]]);
+
+      const baseRootCount = await base.query(
+        async (ctx) => (await ctx.db.query("rootRows").collect()).length,
+      );
+      expect(baseRootCount).toBe(80);
+    } finally {
+      fork2?.dispose();
+      fork1?.dispose();
+      base.dispose();
+    }
+  });
+
+  test("single-table wipe after snapshot materializes CoW _tables overlay so old table rows are not retained", () => {
+    const db = new PersistentDatabase(null, "");
+    const ids: string[] = [];
+    db.startTransaction(false);
+    for (let i = 0; i < 64; i++) {
+      ids.push(db.insert("items", { i }, 1_000 + i));
+    }
+    db.commit(1n);
+
+    const snap = db.snapshot();
+    const oldTableRef = snap.state.tables.get("items");
+    expect(oldTableRef?.byId.size).toBe(64);
+
+    db.startTransaction(false);
+    for (let i = 0; i < ids.length; i++) {
+      db.delete("items", ids[i]!);
+    }
+    db.commit(2n);
+
+    const internal = db as unknown as {
+      _tables: Map<string, { byId: { size: number } }>;
+      _tablesShared: boolean;
+      _tableOverlayName: string | null;
+    };
+    expect(internal._tablesShared).toBe(false);
+    expect(internal._tableOverlayName).toBeNull();
+    expect(internal._tables.get("items")).not.toBe(oldTableRef);
+    expect(internal._tables.get("items")?.byId.size).toBe(0);
+    expect(snap.state.tables.get("items")?.byId.size).toBe(64);
   });
 });

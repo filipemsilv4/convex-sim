@@ -19,9 +19,14 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { PersistentDatabase } from "../engine/database.js";
+import { PersistentDatabase } from "../engine/database.js";
+import { RawMath } from "../engine/intrinsics.js";
 import type { TransactionMetrics } from "../engine/transactionMetrics.js";
-import type { QueryProfileEntry, SharedCounters } from "../engine/types.js";
+import type {
+  ComponentDbSnapshot,
+  QueryProfileEntry,
+  SharedCounters,
+} from "../engine/types.js";
 
 export const ROOT_COMPONENT_PATH = "";
 
@@ -159,9 +164,18 @@ export class NestedLock {
 }
 
 export type ComponentInfo = {
-  db: PersistentDatabase;
+  db: PersistentDatabase | null;
+  snapshot: ComponentDbSnapshot | null;
   modules: (path: string) => Promise<any>;
 };
+
+export function ensureComponentDb(comp: ComponentInfo): PersistentDatabase {
+  if (comp.db === null) {
+    comp.db = PersistentDatabase.fromSnapshot(comp.snapshot!);
+    comp.snapshot = null;
+  }
+  return comp.db;
+}
 
 export interface ProfileSession {
   queries: QueryProfileEntry[];
@@ -171,7 +185,8 @@ export interface ProfileSession {
 export interface ConvexGlobal {
   components: Map<string, ComponentInfo>;
   transactionManager: any;
-  scheduler: any;
+  readonly schedulerOrNull: any;
+  ensureScheduler(): any;
   syscall: (op: string, args: string) => string;
   asyncSyscall: (op: string, args: string) => Promise<string>;
   jsSyscall: (op: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -289,6 +304,10 @@ interface GlobalIsolationState {
     args: Record<string, unknown>,
   ) => Promise<unknown>;
   convexProxySingleton: ConvexProxySingleton;
+  originalGlobalSetTimeout: typeof globalThis.setTimeout;
+  realSetTimeout: typeof globalThis.setTimeout;
+  realClearTimeout: typeof globalThis.clearTimeout;
+  realDateNow: () => number;
 }
 
 const NO_CONTEXT_ERROR =
@@ -360,20 +379,29 @@ const isolationState: GlobalIsolationState = (() => {
       dispatchAsyncSyscall,
       dispatchJsSyscall,
       convexProxySingleton,
+      originalGlobalSetTimeout: globalThis.setTimeout,
+      realSetTimeout: globalThis.setTimeout.bind(globalThis),
+      realClearTimeout: globalThis.clearTimeout.bind(globalThis),
+      realDateNow: globalThis.Date.now.bind(globalThis.Date),
     };
     g[GLOBAL_ISOLATION_SYMBOL] = state;
   } else {
     state.baseGlobalReaders ??= new Array(PATCHABLE_GLOBALS.length);
     state.nonConfigurableMask ??= 0;
+    state.originalGlobalSetTimeout ??= globalThis.setTimeout;
+    state.realSetTimeout ??= globalThis.setTimeout.bind(globalThis);
+    state.realClearTimeout ??= globalThis.clearTimeout.bind(globalThis);
+    state.realDateNow ??= globalThis.Date.now.bind(globalThis.Date);
   }
   return state;
 })();
 
 export const convexFrameStorage = isolationState.frameStorage;
 
-export const originalGlobalSetTimeout = globalThis.setTimeout;
-export const realSetTimeout = globalThis.setTimeout.bind(globalThis);
-export const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+export const originalGlobalSetTimeout = isolationState.originalGlobalSetTimeout;
+export const realSetTimeout = isolationState.realSetTimeout;
+export const realClearTimeout = isolationState.realClearTimeout;
+export const realDateNow = isolationState.realDateNow;
 
 export function getCurrentFrame(): ConvexFrame | undefined {
   return convexFrameStorage.getStore();
@@ -430,7 +458,7 @@ function readBaseGlobal<T>(idx: number, fallback: () => T): T {
 export function virtualNow(convexGlobal: { _clockOffsetMs: number }): number {
   const offset = convexGlobal._clockOffsetMs;
   const BaseDate = readBaseGlobal(DATE_GLOBAL_IDX, readGlobalDate);
-  return Math.trunc(BaseDate.now() + offset);
+  return RawMath.trunc(BaseDate.now() + offset);
 }
 
 export function frameworkGetSetTimeout(): typeof globalThis.setTimeout {
@@ -481,7 +509,7 @@ function resolveVirtualTime(BaseDate: DateConstructor): number | null {
     return frame.txTime;
   }
   if (frame !== undefined && frame.convexGlobal._clockOffsetMs !== 0) {
-    return Math.trunc(BaseDate.now() + frame.convexGlobal._clockOffsetMs);
+    return RawMath.trunc(BaseDate.now() + frame.convexGlobal._clockOffsetMs);
   }
   return null;
 }

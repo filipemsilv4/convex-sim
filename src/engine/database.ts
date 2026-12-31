@@ -22,12 +22,14 @@ import {
 } from "./filters.js";
 import {
   RawMap,
+  RawMath,
   RawSet,
   hasEnumerableObjectProtoKeys,
   rawAssign,
   rawGetPrototypeOf,
   rawHasOwn,
   rawKeys,
+  rawObjectIs,
   rawObjectProto,
 } from "./intrinsics.js";
 import type {
@@ -73,10 +75,14 @@ import {
 import {
   KEY_MAX_SENTINEL,
   KEY_MIN_SENTINEL,
+  OVERFLOW_CLONE_SLOT,
   buildCanonicalDocument,
   buildDocEntry,
+  cloneBuildDocTemplateSharded,
   cloneDocEntry,
+  cloneDocObjectSharded,
   compareKeyTuples,
+  compareStrings,
   computeConvexValueSize,
   decodeWireValue,
   evaluateFieldPath,
@@ -90,17 +96,22 @@ import {
   lastNormalizeMeta,
   normalizeAndCloneConvexValue,
   normalizeNestedFieldValue,
+  packSizeAndSlot,
   resolveKeyShapeFromKeys,
   setOwnProp,
   sortKeys,
   substituteCommitTsEntry,
   tableNameFromId,
+  unpackEntrySize,
+  unpackEntrySlot,
   utf8ByteLength,
   type IndexKeyElement,
   type KeyShape,
 } from "./values.js";
 
 const LAYER_INDEX_TREE_THRESHOLD = 16;
+const PREFIX_BUCKET_MIN_ROWS = 32;
+const OVERLAY_BYPASS_MAX_ENTRIES = 8;
 
 type IndexKeyTuple = IndexKeyElement[];
 
@@ -682,8 +693,9 @@ const FAST_BUILD_HIT: unique symbol = Symbol("convex-sim.fastBuildHit");
 const fastBuild: {
   doc: StoredDocument | null;
   size: number;
+  docSlot: number;
   nestedKeys: readonly string[] | null;
-} = { doc: null, size: 0, nestedKeys: null };
+} = { doc: null, size: 0, docSlot: OVERFLOW_CLONE_SLOT, nestedKeys: null };
 
 function isNestedFieldValue(v: unknown): boolean {
   return v !== null && typeof v === "object" && !isCommitTsPlaceholder(v);
@@ -718,10 +730,85 @@ function assertMatchingSystemFields(
   }
 }
 
+function stableMergeSortByFloat64(
+  idxs: Int32Array,
+  nums: Float64Array,
+  tmpIdx: Int32Array,
+  tmpNum: Float64Array,
+  len: number,
+): void {
+  const RUN = 16;
+  for (let start = 0; start < len; start += RUN) {
+    const end = start + RUN < len ? start + RUN : len;
+    for (let i = start + 1; i < end; i++) {
+      const v = nums[i]!;
+      const id = idxs[i]!;
+      let j = i - 1;
+      while (j >= start && nums[j]! > v) {
+        nums[j + 1] = nums[j]!;
+        idxs[j + 1] = idxs[j]!;
+        j--;
+      }
+      nums[j + 1] = v;
+      idxs[j + 1] = id;
+    }
+  }
+  let srcIdx = idxs;
+  let srcNum = nums;
+  let dstIdx = tmpIdx;
+  let dstNum = tmpNum;
+  for (let width = RUN; width < len; width <<= 1) {
+    for (let left = 0; left < len; left += width << 1) {
+      const mid = left + width < len ? left + width : len;
+      const right = left + (width << 1) < len ? left + (width << 1) : len;
+      let i = left;
+      let j = mid;
+      let k = left;
+      while (i < mid && j < right) {
+        if (srcNum[i]! <= srcNum[j]!) {
+          dstNum[k] = srcNum[i]!;
+          dstIdx[k] = srcIdx[i]!;
+          i++;
+        } else {
+          dstNum[k] = srcNum[j]!;
+          dstIdx[k] = srcIdx[j]!;
+          j++;
+        }
+        k++;
+      }
+      while (i < mid) {
+        dstNum[k] = srcNum[i]!;
+        dstIdx[k] = srcIdx[i]!;
+        i++;
+        k++;
+      }
+      while (j < right) {
+        dstNum[k] = srcNum[j]!;
+        dstIdx[k] = srcIdx[j]!;
+        j++;
+        k++;
+      }
+    }
+    const swapIdx = srcIdx;
+    srcIdx = dstIdx;
+    dstIdx = swapIdx;
+    const swapNum = srcNum;
+    srcNum = dstNum;
+    dstNum = swapNum;
+  }
+  if (srcIdx !== idxs) {
+    for (let i = 0; i < len; i++) {
+      idxs[i] = srcIdx[i]!;
+      nums[i] = srcNum[i]!;
+    }
+  }
+}
+
 function buildSortedIndexTree(
   byId: StringBTree<DocEntry, DocumentId>,
   extractor: IndexKeyExtractor,
   comparator: IndexKeyComparator,
+  fields?: readonly string[],
 ): PersistentBTree<IndexKeyTuple, DocEntry> {
   const count = byId.size;
   if (count === 0) {
@@ -729,6 +816,45 @@ function buildSortedIndexTree(
   }
   const keys = new Array<IndexKeyTuple>(count);
   const values = new Array<DocEntry>(count);
+
+  let bucketKind = 0;
+  if (count >= PREFIX_BUCKET_MIN_ROWS && fields !== undefined) {
+    const flen = fields.length;
+    if (
+      flen === 3 &&
+      fields[1] === "_creationTime" &&
+      fields[2] === "_id"
+    ) {
+      bucketKind = 1;
+    } else if (flen === 2 && fields[1] === "_id") {
+      bucketKind = 2;
+    } else if (
+      flen === 4 &&
+      fields[2] === "_creationTime" &&
+      fields[3] === "_id"
+    ) {
+      bucketKind = 3;
+    }
+  }
+
+  let bucketEligible = bucketKind !== 0;
+  let leadType = 0;
+  let prevCt = -Infinity;
+  let hasPrevCt = false;
+  const maxBuckets = count >> 1;
+  let nextIdx: Int32Array | null = bucketEligible ? new Int32Array(count) : null;
+  let strMap: Map<string, number> | null = null;
+  let bucketKeys: string[] | null = null;
+  let bucketHead: number[] | null = null;
+  let bucketTail: number[] | null = null;
+  let bucketLen: number[] | null = null;
+  let boolHead0 = -1;
+  let boolTail0 = -1;
+  let boolLen0 = 0;
+  let boolHead1 = -1;
+  let boolTail1 = -1;
+  let boolLen1 = 0;
+
   let i = 0;
   let sorted = true;
   let prevKey: IndexKeyTuple | null = null;
@@ -743,18 +869,228 @@ function buildSortedIndexTree(
     keys[i] = key;
     values[i] = entry;
     prevKey = key;
+
+    if (bucketEligible) {
+      if (bucketKind !== 2) {
+        const ct = entry.doc._creationTime;
+        if (
+          typeof ct !== "number" ||
+          ct !== ct ||
+          (ct === 0 && rawObjectIs(ct, -0)) ||
+          (hasPrevCt && ct < prevCt)
+        ) {
+          bucketEligible = false;
+        } else {
+          prevCt = ct;
+          hasPrevCt = true;
+        }
+      }
+      if (bucketEligible) {
+        const k0 = key[0];
+        if (leadType === 0) {
+          if (typeof k0 === "string") {
+            leadType = 1;
+            strMap = new RawMap();
+            bucketKeys = [];
+            bucketHead = [];
+            bucketTail = [];
+            bucketLen = [];
+          } else if (typeof k0 === "boolean") {
+            leadType = 2;
+          } else {
+            bucketEligible = false;
+          }
+        }
+        if (bucketEligible) {
+          if (leadType === 1) {
+            if (typeof k0 !== "string") {
+              bucketEligible = false;
+            } else {
+              const bid = strMap!.get(k0);
+              nextIdx![i] = -1;
+              if (bid === undefined) {
+                const newBid = bucketKeys!.length;
+                if (newBid >= maxBuckets) {
+                  bucketEligible = false;
+                } else {
+                  strMap!.set(k0, newBid);
+                  bucketKeys!.push(k0);
+                  bucketHead!.push(i);
+                  bucketTail!.push(i);
+                  bucketLen!.push(1);
+                }
+              } else {
+                nextIdx![bucketTail![bid]!] = i;
+                bucketTail![bid] = i;
+                bucketLen![bid] = bucketLen![bid]! + 1;
+              }
+            }
+          } else {
+            if (typeof k0 !== "boolean") {
+              bucketEligible = false;
+            } else {
+              nextIdx![i] = -1;
+              if (!k0) {
+                if (boolHead0 === -1) {
+                  boolHead0 = i;
+                  boolTail0 = i;
+                } else {
+                  nextIdx![boolTail0] = i;
+                  boolTail0 = i;
+                }
+                boolLen0 += 1;
+              } else {
+                if (boolHead1 === -1) {
+                  boolHead1 = i;
+                  boolTail1 = i;
+                } else {
+                  nextIdx![boolTail1] = i;
+                  boolTail1 = i;
+                }
+                boolLen1 += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
     i++;
   }
-  if (!sorted) {
-    const pairs = new Array<{ key: IndexKeyTuple; entry: DocEntry }>(i);
-    for (let j = 0; j < i; j++) {
-      pairs[j] = { key: keys[j]!, entry: values[j]! };
+
+  if (sorted) {
+    return PersistentBTree.fromSortedEntries(comparator, keys, values);
+  }
+
+  if (bucketEligible && i > 0) {
+    const outKeys = new Array<IndexKeyTuple>(i);
+    const outValues = new Array<DocEntry>(i);
+    let outPos = 0;
+
+    let orderedHeads: number[];
+    let orderedLens: number[];
+    if (leadType === 2) {
+      orderedHeads = [];
+      orderedLens = [];
+      if (boolLen0 > 0) {
+        orderedHeads.push(boolHead0);
+        orderedLens.push(boolLen0);
+      }
+      if (boolLen1 > 0) {
+        orderedHeads.push(boolHead1);
+        orderedLens.push(boolLen1);
+      }
+    } else {
+      const nb = bucketKeys!.length;
+      const perm = new Array<number>(nb);
+      for (let b = 0; b < nb; b++) {
+        perm[b] = b;
+      }
+      const bKeys = bucketKeys!;
+      perm.sort((a, b) => compareStrings(bKeys[a]!, bKeys[b]!));
+      orderedHeads = new Array<number>(nb);
+      orderedLens = new Array<number>(nb);
+      for (let b = 0; b < nb; b++) {
+        const bid = perm[b]!;
+        orderedHeads[b] = bucketHead![bid]!;
+        orderedLens[b] = bucketLen![bid]!;
+      }
     }
-    pairs.sort((a, b) => comparator(a.key, b.key));
-    for (let j = 0; j < i; j++) {
-      keys[j] = pairs[j]!.key;
-      values[j] = pairs[j]!.entry;
+
+    let bIdxBuf: Int32Array | null = null;
+    let bNumBuf: Float64Array | null = null;
+    let tmpIdxBuf: Int32Array | null = null;
+    let tmpNumBuf: Float64Array | null = null;
+
+    for (let b = 0; b < orderedHeads.length; b++) {
+      const head = orderedHeads[b]!;
+      const len = orderedLens[b]!;
+      if (bucketKind !== 3 || len <= 1) {
+        let idx = head;
+        while (idx !== -1) {
+          outKeys[outPos] = keys[idx]!;
+          outValues[outPos] = values[idx]!;
+          outPos += 1;
+          idx = nextIdx![idx]!;
+        }
+        continue;
+      }
+
+      if (bIdxBuf === null || bIdxBuf.length < len) {
+        bIdxBuf = new Int32Array(len);
+        bNumBuf = new Float64Array(len);
+        tmpIdxBuf = new Int32Array(len);
+        tmpNumBuf = new Float64Array(len);
+      }
+      let allCleanNumbers = true;
+      let alreadySubSorted = true;
+      let prevNum = -Infinity;
+      let pos = 0;
+      let idx = head;
+      while (idx !== -1) {
+        bIdxBuf[pos] = idx;
+        if (allCleanNumbers) {
+          const k1 = keys[idx]![1];
+          if (
+            typeof k1 !== "number" ||
+            k1 !== k1 ||
+            (k1 === 0 && rawObjectIs(k1, -0))
+          ) {
+            allCleanNumbers = false;
+          } else {
+            bNumBuf![pos] = k1;
+            if (pos > 0 && k1 < prevNum) {
+              alreadySubSorted = false;
+            }
+            prevNum = k1;
+          }
+        }
+        pos += 1;
+        idx = nextIdx![idx]!;
+      }
+
+      if (allCleanNumbers) {
+        if (!alreadySubSorted) {
+          stableMergeSortByFloat64(
+            bIdxBuf,
+            bNumBuf!,
+            tmpIdxBuf!,
+            tmpNumBuf!,
+            len,
+          );
+        }
+        for (let p = 0; p < len; p++) {
+          const rowIdx = bIdxBuf[p]!;
+          outKeys[outPos] = keys[rowIdx]!;
+          outValues[outPos] = values[rowIdx]!;
+          outPos += 1;
+        }
+      } else {
+        const pairs = new Array<{ key: IndexKeyTuple; entry: DocEntry }>(len);
+        for (let p = 0; p < len; p++) {
+          const rowIdx = bIdxBuf[p]!;
+          pairs[p] = { key: keys[rowIdx]!, entry: values[rowIdx]! };
+        }
+        pairs.sort((a, b) => comparator(a.key, b.key));
+        for (let p = 0; p < len; p++) {
+          outKeys[outPos] = pairs[p]!.key;
+          outValues[outPos] = pairs[p]!.entry;
+          outPos += 1;
+        }
+      }
     }
+
+    return PersistentBTree.fromSortedEntries(comparator, outKeys, outValues);
+  }
+
+  const pairs = new Array<{ key: IndexKeyTuple; entry: DocEntry }>(i);
+  for (let j = 0; j < i; j++) {
+    pairs[j] = { key: keys[j]!, entry: values[j]! };
+  }
+  pairs.sort((a, b) => comparator(a.key, b.key));
+  for (let j = 0; j < i; j++) {
+    keys[j] = pairs[j]!.key;
+    values[j] = pairs[j]!.entry;
   }
   return PersistentBTree.fromSortedEntries(comparator, keys, values);
 }
@@ -852,6 +1188,82 @@ function sortPairedByKey<T>(keys: string[], paired: T[] | null): void {
   }
 }
 
+function syncNormalizedNestedFields(
+  captured: Record<string, unknown>,
+  out: Record<string, unknown>,
+  nestedKeys: readonly string[],
+): void {
+  for (let i = 0; i < nestedKeys.length; i++) {
+    const k = nestedKeys[i]!;
+    setOwnProp(captured, k, out[k]);
+  }
+}
+
+function buildPartialTryBuildCaptured(
+  keys: readonly string[],
+  out: Record<string, unknown>,
+  upto: number,
+  hasSysId: boolean,
+  rawSysId: unknown,
+  hasSysCt: boolean,
+  rawSysCt: unknown,
+  skippedUndefPos: readonly number[] | null,
+  skippedUndefKeys: readonly string[] | null,
+): Record<string, unknown> {
+  const res: Record<string, unknown> = {};
+  const uLen = skippedUndefPos !== null ? skippedUndefPos.length : 0;
+  let uIdx = 0;
+  for (let j = 0; j < upto; j++) {
+    while (uIdx < uLen && skippedUndefPos![uIdx] === j) {
+      setOwnProp(res, skippedUndefKeys![uIdx]!, undefined);
+      uIdx += 1;
+    }
+    const pk = keys[j]!;
+    if (pk === "_id") {
+      if (hasSysId) setOwnProp(res, "_id", rawSysId);
+    } else if (pk === "_creationTime") {
+      if (hasSysCt) setOwnProp(res, "_creationTime", rawSysCt);
+    } else {
+      setOwnProp(res, pk, out[pk]);
+    }
+  }
+  while (uIdx < uLen && skippedUndefPos![uIdx] === upto) {
+    setOwnProp(res, skippedUndefKeys![uIdx]!, undefined);
+    uIdx += 1;
+  }
+  return res;
+}
+
+function buildCapturedKeysPrefix(
+  keys: readonly string[],
+  upto: number,
+  curKey?: string,
+  curVal?: unknown,
+): string[] {
+  const res = new Array<string>(upto);
+  for (let j = 0; j < upto; j++) {
+    res[j] = keys[j]!;
+  }
+  if (curKey !== undefined && curVal !== undefined) {
+    res.push(curKey);
+  }
+  return res;
+}
+
+function buildPatchCaptured(
+  readKeys: readonly string[],
+  readVals: readonly unknown[],
+  curKey: string,
+  curVal: unknown,
+): Record<string, unknown> {
+  const captured: Record<string, unknown> = {};
+  for (let i = 0; i < readKeys.length; i++) {
+    setOwnProp(captured, readKeys[i]!, readVals[i]);
+  }
+  setOwnProp(captured, curKey, curVal);
+  return captured;
+}
+
 function buildDocFromCapturedAndShape(
   plan: WritePlan,
   shape: KeyShape,
@@ -870,7 +1282,7 @@ function buildDocFromCapturedAndShape(
     return false;
   }
   const docTemplate = getDocTemplate(shape);
-  const out: Record<string, unknown> = { ...docTemplate };
+  const out = cloneBuildDocTemplateSharded(docTemplate, shape.docCloneSlot);
   let size = 31 + shape.docKeyBytes;
   const keys = shape.keys;
   let ui = 0;
@@ -959,14 +1371,8 @@ function buildDocFromCapturedAndShape(
       size += lastNormalizeMeta.size;
       out[k] = normalizedVal;
     }
-    const syncNormalizedNested = (): void => {
-      for (let i = 0; i < nestedKeys!.length; i++) {
-        const k = nestedKeys![i]!;
-        setOwnProp(captured, k, out[k]);
-      }
-    };
     if (hadPending) {
-      syncNormalizedNested();
+      syncNormalizedNestedFields(captured, out, nestedKeys);
       return false;
     }
     if (nestedChecks !== null) {
@@ -974,13 +1380,13 @@ function buildDocFromCapturedAndShape(
         const check = nestedChecks[i]!;
         const val = out[nestedKeys[i]!];
         if (typeof check === "string" || check(val, true) !== null) {
-          syncNormalizedNested();
+          syncNormalizedNestedFields(captured, out, nestedKeys);
           return false;
         }
       }
     }
     if (plan.mode === "full" && plan.fullCheck!(out, true) !== null) {
-      syncNormalizedNested();
+      syncNormalizedNestedFields(captured, out, nestedKeys);
       return false;
     }
   } else if (plan.mode === "full" && plan.fullCheck!(out, true) !== null) {
@@ -989,6 +1395,7 @@ function buildDocFromCapturedAndShape(
 
   fastBuild.doc = out as StoredDocument;
   fastBuild.size = size;
+  fastBuild.docSlot = shape.docCloneSlot;
   fastBuild.nestedKeys = nestedKeys;
   return true;
 }
@@ -1101,6 +1508,8 @@ export class PersistentDatabase {
 
   private _tables: Map<string, PersistentTableState> = EMPTY_TABLES_MAP;
   private _tablesShared = true;
+  private _tableOverlayName: string | null = null;
+  private _tableOverlayState: PersistentTableState | null = null;
   private _storage: StringBTree<Blob, DocumentId> = EMPTY_STORAGE_BTREE;
   private _storageShared = true;
   private _nextDocIds: Map<string, number> | null = null;
@@ -1196,7 +1605,14 @@ export class PersistentDatabase {
     }
   }
 
-  private _ensureMutableTables(): void {
+  private _getTableState(tableName: string): PersistentTableState | undefined {
+    if (this._tableOverlayName === tableName) {
+      return this._tableOverlayState!;
+    }
+    return this._tables.get(tableName);
+  }
+
+  private _materializeTableOverlay(): void {
     if (this._tablesShared) {
       this._tables =
         this._tables === EMPTY_TABLES_MAP
@@ -1204,6 +1620,32 @@ export class PersistentDatabase {
           : new RawMap(this._tables);
       this._tablesShared = false;
     }
+    if (this._tableOverlayName !== null) {
+      this._tables.set(this._tableOverlayName, this._tableOverlayState!);
+      this._tableOverlayName = null;
+      this._tableOverlayState = null;
+    }
+  }
+
+  private _setTableState(
+    tableName: string,
+    state: PersistentTableState,
+  ): void {
+    if (this._tablesShared && this._tables !== EMPTY_TABLES_MAP) {
+      if (
+        this._tableOverlayName === null ||
+        this._tableOverlayName === tableName
+      ) {
+        this._tableOverlayName = tableName;
+        this._tableOverlayState = state;
+        return;
+      }
+      this._materializeTableOverlay();
+    } else if (this._tablesShared) {
+      this._tables = new RawMap();
+      this._tablesShared = false;
+    }
+    this._tables.set(tableName, state);
   }
 
   private _ensureMutableStorage(): void {
@@ -1240,6 +1682,9 @@ export class PersistentDatabase {
     ) {
       tableState.baseTable = null;
       tableState.deltaIds = null;
+      if (this._tablesShared && this._tableOverlayName === tableName) {
+        this._materializeTableOverlay();
+      }
     }
   }
 
@@ -1271,7 +1716,7 @@ export class PersistentDatabase {
         }
       }
     }
-    return this._tables.get(tableName)?.byId.get(id) ?? null;
+    return this._getTableState(tableName)?.byId.get(id) ?? null;
   }
 
   private _hasPendingInStack(tableName: string, id: DocumentId): boolean {
@@ -1428,7 +1873,7 @@ export class PersistentDatabase {
       pendingCommitTsIds.size > 0;
 
     for (const [tableName, bucket] of tableMaps) {
-      let tableState = this._tables.get(tableName);
+      let tableState = this._getTableState(tableName);
 
       if (tableState === undefined && bucket.map.size > 1) {
         const ids: DocumentId[] = [];
@@ -1464,7 +1909,6 @@ export class PersistentDatabase {
               entries[i] = pairs[i]!.entry;
             }
           }
-          this._ensureMutableTables();
           tableState = {
             byId: StringBTree.fromSortedEntries(ids, entries),
             byCreationTime: null,
@@ -1474,20 +1918,21 @@ export class PersistentDatabase {
             baseTable: null,
             deltaIds: null,
           };
-          this._tables.set(tableName, tableState);
+          this._setTableState(tableName, tableState);
         }
         continue;
       }
 
       if (tableState !== undefined && tableState.shared) {
-        this._ensureMutableTables();
         tableState = unshareTableState(tableState);
-        this._tables.set(tableName, tableState);
+        this._setTableState(tableName, tableState);
         this._maybeClearBaseTracking(tableName, tableState);
       }
 
+      const wasTrackingBase =
+        tableState !== undefined && tableState.baseTable !== null;
+
       for (const [id, rawNewEntry] of bucket.map) {
-        const oldEntry = tableState?.byId.get(id) ?? null;
         const finalEntry =
           rawNewEntry !== null && checkPending && pendingCommitTsIds!.has(id)
             ? substituteCommitTsEntry(rawNewEntry, commitTs!)
@@ -1498,22 +1943,52 @@ export class PersistentDatabase {
             this._ensureMutableStorage();
             this._storage = this._storage.delete(id);
           }
-          if (tableState !== undefined && oldEntry !== null) {
-            this._removeEntryFromTableState(tableState, oldEntry);
+          if (tableState !== undefined) {
+            const oldEntry = tableState.byId.deleteAndGetPrev(id);
+            if (oldEntry !== undefined) {
+              this._removeSecondaryIndexesFromTableState(tableState, oldEntry);
+            }
           }
         } else {
           if (tableState === undefined) {
-            this._ensureMutableTables();
             tableState = createEmptyTableState();
-            this._tables.set(tableName, tableState);
+            this._setTableState(tableName, tableState);
           }
-          this._upsertEntryInTableState(tableState, oldEntry, finalEntry);
+          const oldEntry = tableState.byId.setAndGetPrev(id, finalEntry) ?? null;
+          this._upsertSecondaryIndexesInTableState(
+            tableState,
+            oldEntry,
+            finalEntry,
+          );
+        }
+      }
+
+      if (
+        tableState !== undefined &&
+        this._tablesShared &&
+        this._tableOverlayName === tableName &&
+        tableState.baseTable === null
+      ) {
+        if (wasTrackingBase) {
+          this._materializeTableOverlay();
+        } else {
+          const oldShared = this._tables.get(tableName);
+          if (
+            oldShared !== undefined &&
+            oldShared !== tableState &&
+            (tableState.byId.size === 0 ||
+              (oldShared.byId.size > 0 &&
+                tableState.byId.size <=
+                  oldShared.byId.size - (oldShared.byId.size >> 2)))
+          ) {
+            this._materializeTableOverlay();
+          }
         }
       }
     }
 
     if (files !== null && files.size > 0) {
-      const storageTable = this._tables.get("_storage");
+      const storageTable = this._getTableState("_storage");
       for (const [fileId, blob] of files) {
         if (storageTable === undefined || !storageTable.byId.has(fileId)) {
           continue;
@@ -1524,12 +1999,11 @@ export class PersistentDatabase {
     }
   }
 
-  private _removeEntryFromTableState(
+  private _removeSecondaryIndexesFromTableState(
     tableState: PersistentTableState,
     oldEntry: DocEntry,
   ): void {
     const oldDoc = oldEntry.doc;
-    tableState.byId = tableState.byId.delete(oldDoc._id);
     recordTableDelta(tableState, oldDoc._id);
     if (tableState.byCreationTime !== null) {
       tableState.byCreationTime = tableState.byCreationTime.delete([
@@ -1559,14 +2033,13 @@ export class PersistentDatabase {
     }
   }
 
-  private _upsertEntryInTableState(
+  private _upsertSecondaryIndexesInTableState(
     tableState: PersistentTableState,
     oldEntry: DocEntry | null,
     newEntry: DocEntry,
   ): void {
     const newDoc = newEntry.doc;
     const oldDoc = oldEntry !== null ? oldEntry.doc : null;
-    tableState.byId = tableState.byId.set(newDoc._id, newEntry);
     recordTableDelta(tableState, newDoc._id);
 
     if (tableState.byCreationTime !== null) {
@@ -1737,35 +2210,41 @@ export class PersistentDatabase {
     );
   }
 
-  private _getRawEntry(
-    tableName: string | undefined,
-    id: string,
+  private _getRawEntryResolved(
+    resolvedTable: string | null,
+    id: DocumentId,
   ): DocEntry | null {
-    this._validateId(tableName, id);
-    const resolvedTable = tableName ?? tableNameFromId(id);
     if (resolvedTable === null) {
       return null;
     }
     for (let i = this._txStack.length - 1; i >= 0; i--) {
       const layer = this._txStack[i]!.layer;
       if (layer !== null) {
-        const write = layer.tableMaps
-          .get(resolvedTable)
-          ?.map.get(id as DocumentId);
+        const write = layer.tableMaps.get(resolvedTable)?.map.get(id);
         if (write !== undefined) {
           return write;
         }
       }
     }
-    return this._tables.get(resolvedTable)?.byId.get(id as DocumentId) ?? null;
+    return this._getTableState(resolvedTable)?.byId.get(id) ?? null;
   }
 
-  private _recordGetOcc(tableName: string | undefined, id: string): void {
-    if (!this._isRecordingOcc()) {
-      return;
-    }
-    const resolvedTable = tableName ?? tableNameFromId(id);
-    if (resolvedTable === null) {
+  private _getRawEntry(
+    tableName: string | undefined,
+    id: string,
+  ): DocEntry | null {
+    this._validateId(tableName, id);
+    return this._getRawEntryResolved(
+      tableName ?? tableNameFromId(id),
+      id as DocumentId,
+    );
+  }
+
+  private _recordGetOccResolved(
+    resolvedTable: string | null,
+    id: string,
+  ): void {
+    if (!this._isRecordingOcc() || resolvedTable === null) {
       return;
     }
     const bound: KeyBound = { key: [id as Value], inclusive: true };
@@ -1781,26 +2260,27 @@ export class PersistentDatabase {
 
   get(tableName: string | undefined, id: string): StoredDocument | null {
     this._validateId(tableName, id);
-    const entry = this._getRawEntry(tableName, id);
-    this._recordGetOcc(tableName, id);
+    const resolvedTable = tableName ?? tableNameFromId(id);
+    const entry = this._getRawEntryResolved(resolvedTable, id as DocumentId);
+    this._recordGetOccResolved(resolvedTable, id);
     if (entry === null) {
       this._lastReadSize = 0;
       return null;
     }
-    this._lastReadSize = entry.size;
+    this._lastReadSize = unpackEntrySize(entry.sizeAndSlot);
     return cloneDocEntry(entry);
   }
 
   getCommitted(tableName: string, id: string): StoredDocument | null {
     this._validateId(tableName, id);
     const entry =
-      this._tables.get(tableName)?.byId.get(id as DocumentId) ?? null;
+      this._getTableState(tableName)?.byId.get(id as DocumentId) ?? null;
     return entry === null ? null : cloneDocEntry(entry);
   }
 
   getStoredDocSize(tableName: string | undefined, id: string): number | null {
     const entry = this._getRawEntry(tableName, id);
-    return entry === null ? null : entry.size;
+    return entry === null ? null : unpackEntrySize(entry.sizeAndSlot);
   }
 
   normalizeId(tableName: string, idString: string): DocumentId | null {
@@ -1811,10 +2291,35 @@ export class PersistentDatabase {
     tableName: string,
     sharedCounters?: SharedCounters,
   ): DocumentId {
-    const map =
-      sharedCounters !== undefined
-        ? sharedCounters.nextDocIds
-        : this._ensureMutableNextDocIds();
+    if (sharedCounters !== undefined) {
+      if (sharedCounters.nextDocIdsShared) {
+        const ovTable = sharedCounters.overlayTable;
+        if (ovTable === tableName) {
+          const nextNum = sharedCounters.overlayNext!;
+          sharedCounters.overlayNext = nextNum + 1;
+          return internDocumentId(tableName, nextNum) as DocumentId;
+        }
+        if (ovTable === undefined || ovTable === null) {
+          const nextNum = sharedCounters.nextDocIds.get(tableName) ?? 10000;
+          sharedCounters.overlayTable = tableName;
+          sharedCounters.overlayNext = nextNum + 1;
+          return internDocumentId(tableName, nextNum) as DocumentId;
+        }
+        const cloned = new RawMap(sharedCounters.nextDocIds);
+        cloned.set(ovTable, sharedCounters.overlayNext!);
+        sharedCounters.nextDocIds = cloned;
+        sharedCounters.nextDocIdsShared = false;
+        sharedCounters.overlayTable = null;
+        const nextNum = cloned.get(tableName) ?? 10000;
+        cloned.set(tableName, nextNum + 1);
+        return internDocumentId(tableName, nextNum) as DocumentId;
+      }
+      const map = sharedCounters.nextDocIds;
+      const nextNum = map.get(tableName) ?? 10000;
+      map.set(tableName, nextNum + 1);
+      return internDocumentId(tableName, nextNum) as DocumentId;
+    }
+    const map = this._ensureMutableNextDocIds();
     const nextNum = map.get(tableName) ?? 10000;
     map.set(tableName, nextNum + 1);
     return internDocumentId(tableName, nextNum) as DocumentId;
@@ -1857,7 +2362,7 @@ export class PersistentDatabase {
       ) as StoredDocument;
       return {
         doc,
-        size: totalSize,
+        sizeAndSlot: packSizeAndSlot(totalSize, OVERFLOW_CLONE_SLOT),
         nestedKeys: internNestedKeys(rawNestedKeys),
       };
     }
@@ -1867,7 +2372,7 @@ export class PersistentDatabase {
       checkMaxDocSize(tableName, totalSize);
       return {
         doc,
-        size: totalSize,
+        sizeAndSlot: packSizeAndSlot(totalSize, OVERFLOW_CLONE_SLOT),
         nestedKeys: internNestedKeys(rawNestedKeys),
       };
     }
@@ -1899,7 +2404,10 @@ export class PersistentDatabase {
       const keys = predShape.keys;
       const keyLen = keys.length;
       const docTemplate = getDocTemplate(predShape);
-      const out: Record<string, unknown> = { ...docTemplate };
+      const out = cloneBuildDocTemplateSharded(
+        docTemplate,
+        predShape.docCloneSlot,
+      );
       let size = 31 + predShape.docKeyBytes;
       let i = 0;
       let ui = 0;
@@ -1914,45 +2422,6 @@ export class PersistentDatabase {
       let skippedUndefPos: number[] | null = null;
       let skippedUndefKeys: string[] | null = null;
       let shapeMismatchOnly = false;
-
-      const buildPartialCaptured = (upto: number): Record<string, unknown> => {
-        const res: Record<string, unknown> = {};
-        const uPos = skippedUndefPos;
-        const uKeys = skippedUndefKeys;
-        const uLen = uPos !== null ? uPos.length : 0;
-        let uIdx = 0;
-        for (let j = 0; j < upto; j++) {
-          while (uIdx < uLen && uPos![uIdx] === j) {
-            setOwnProp(res, uKeys![uIdx]!, undefined);
-            uIdx += 1;
-          }
-          const pk = keys[j]!;
-          if (pk === "_id") {
-            if (hasSysId) setOwnProp(res, "_id", rawSysId);
-          } else if (pk === "_creationTime") {
-            if (hasSysCt) setOwnProp(res, "_creationTime", rawSysCt);
-          } else {
-            setOwnProp(res, pk, out[pk]);
-          }
-        }
-        while (uIdx < uLen && uPos![uIdx] === upto) {
-          setOwnProp(res, uKeys![uIdx]!, undefined);
-          uIdx += 1;
-        }
-        return res;
-      };
-
-      const startCapture = (curKey: string, curVal: unknown): void => {
-        captured = buildPartialCaptured(i);
-        capturedKeys = [];
-        for (let j = 0; j < i; j++) {
-          capturedKeys.push(keys[j]!);
-        }
-        setOwnProp(captured, curKey, curVal);
-        if (curVal !== undefined) {
-          capturedKeys.push(curKey);
-        }
-      };
 
       for (const k in value) {
         const v = value[k];
@@ -1975,12 +2444,36 @@ export class PersistentDatabase {
         }
         if (i >= keyLen || keys[i] !== k) {
           shapeMismatchOnly = true;
-          startCapture(k, v);
+          captured = buildPartialTryBuildCaptured(
+            keys,
+            out,
+            i,
+            hasSysId,
+            rawSysId,
+            hasSysCt,
+            rawSysCt,
+            skippedUndefPos,
+            skippedUndefKeys,
+          );
+          setOwnProp(captured, k, v);
+          capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
           continue;
         }
         if (k === "_id") {
           if (!allowSystemKeys || existing === null || v !== existing._id) {
-            startCapture(k, v);
+            captured = buildPartialTryBuildCaptured(
+              keys,
+              out,
+              i,
+              hasSysId,
+              rawSysId,
+              hasSysCt,
+              rawSysCt,
+              skippedUndefPos,
+              skippedUndefKeys,
+            );
+            setOwnProp(captured, k, v);
+            capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
             continue;
           }
           rawSysId = v;
@@ -1994,7 +2487,19 @@ export class PersistentDatabase {
             existing === null ||
             v !== existing._creationTime
           ) {
-            startCapture(k, v);
+            captured = buildPartialTryBuildCaptured(
+              keys,
+              out,
+              i,
+              hasSysId,
+              rawSysId,
+              hasSysCt,
+              rawSysCt,
+              skippedUndefPos,
+              skippedUndefKeys,
+            );
+            setOwnProp(captured, k, v);
+            capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
             continue;
           }
           rawSysCt = v;
@@ -2005,7 +2510,19 @@ export class PersistentDatabase {
         const check = hasFieldChecks ? predChecks![ui]! : null;
         if (v === null) {
           if (check !== null && !checkFieldValue(check, null, "object")) {
-            startCapture(k, v);
+            captured = buildPartialTryBuildCaptured(
+              keys,
+              out,
+              i,
+              hasSysId,
+              rawSysId,
+              hasSysCt,
+              rawSysCt,
+              skippedUndefPos,
+              skippedUndefKeys,
+            );
+            setOwnProp(captured, k, v);
+            capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
             continue;
           }
           size += 1;
@@ -2014,21 +2531,57 @@ export class PersistentDatabase {
           const t = typeof v;
           if (t === "string") {
             if (check !== null && !checkFieldValue(check, v, "string")) {
-              startCapture(k, v);
+              captured = buildPartialTryBuildCaptured(
+                keys,
+                out,
+                i,
+                hasSysId,
+                rawSysId,
+                hasSysCt,
+                rawSysCt,
+                skippedUndefPos,
+                skippedUndefKeys,
+              );
+              setOwnProp(captured, k, v);
+              capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
               continue;
             }
             size += 2 + utf8ByteLength(v as string);
             out[k] = v;
           } else if (t === "number") {
             if (check !== null && !checkFieldValue(check, v, "number")) {
-              startCapture(k, v);
+              captured = buildPartialTryBuildCaptured(
+                keys,
+                out,
+                i,
+                hasSysId,
+                rawSysId,
+                hasSysCt,
+                rawSysCt,
+                skippedUndefPos,
+                skippedUndefKeys,
+              );
+              setOwnProp(captured, k, v);
+              capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
               continue;
             }
             size += 9;
             out[k] = v;
           } else if (t === "boolean") {
             if (check !== null && !checkFieldValue(check, v, "boolean")) {
-              startCapture(k, v);
+              captured = buildPartialTryBuildCaptured(
+                keys,
+                out,
+                i,
+                hasSysId,
+                rawSysId,
+                hasSysCt,
+                rawSysCt,
+                skippedUndefPos,
+                skippedUndefKeys,
+              );
+              setOwnProp(captured, k, v);
+              capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
               continue;
             }
             size += 1;
@@ -2043,7 +2596,19 @@ export class PersistentDatabase {
             }
             out[k] = v;
           } else {
-            startCapture(k, v);
+            captured = buildPartialTryBuildCaptured(
+              keys,
+              out,
+              i,
+              hasSysId,
+              rawSysId,
+              hasSysCt,
+              rawSysCt,
+              skippedUndefPos,
+              skippedUndefKeys,
+            );
+            setOwnProp(captured, k, v);
+            capturedKeys = buildCapturedKeysPrefix(keys, i, k, v);
             continue;
           }
         }
@@ -2052,11 +2617,18 @@ export class PersistentDatabase {
       }
 
       if (captured === null && i !== keyLen) {
-        captured = buildPartialCaptured(i);
-        capturedKeys = [];
-        for (let j = 0; j < i; j++) {
-          capturedKeys.push(keys[j]!);
-        }
+        captured = buildPartialTryBuildCaptured(
+          keys,
+          out,
+          i,
+          hasSysId,
+          rawSysId,
+          hasSysCt,
+          rawSysCt,
+          skippedUndefPos,
+          skippedUndefKeys,
+        );
+        capturedKeys = buildCapturedKeysPrefix(keys, i);
         shapeMismatchOnly = true;
       }
 
@@ -2102,11 +2674,22 @@ export class PersistentDatabase {
         ) {
           fastBuild.doc = out as StoredDocument;
           fastBuild.size = size;
+          fastBuild.docSlot = predShape.docCloneSlot;
           fastBuild.nestedKeys = nestedKeys;
           return FAST_BUILD_HIT;
         }
 
-        return buildPartialCaptured(keyLen);
+        return buildPartialTryBuildCaptured(
+          keys,
+          out,
+          keyLen,
+          hasSysId,
+          rawSysId,
+          hasSysCt,
+          rawSysCt,
+          skippedUndefPos,
+          skippedUndefKeys,
+        );
       }
 
       if (shapeMismatchOnly) {
@@ -2169,10 +2752,10 @@ export class PersistentDatabase {
   private _patchFast(
     value: Record<string, unknown>,
     existingEntry: DocEntry,
+    actualTable: string,
   ): typeof FAST_BUILD_HIT | Record<string, unknown> | null {
     const proto = rawGetPrototypeOf(value);
     const existing = existingEntry.doc;
-    const actualTable = tableNameFromId(existing._id)!;
     if (
       proto !== rawObjectProto ||
       hasEnumerableObjectProtoKeys() ||
@@ -2182,22 +2765,18 @@ export class PersistentDatabase {
       return null;
     }
 
-    const patched = { ...existing } as Record<string, Value>;
-    let size = existingEntry.size;
+    const existingSlot = unpackEntrySlot(existingEntry.sizeAndSlot);
+    const patched = cloneDocObjectSharded(
+      existing,
+      existingSlot,
+    ) as Record<string, Value>;
+    let size = unpackEntrySize(existingEntry.sizeAndSlot);
     let nestedChanged = false;
     const readKeys: string[] = [];
     const readVals: unknown[] = [];
     let nestedKeys: string[] | null = null;
     let nestedVals: unknown[] | null = null;
     let captured: Record<string, unknown> | null = null;
-
-    const startCapture = (curKey: string, curVal: unknown): void => {
-      captured = {};
-      for (let i = 0; i < readKeys.length; i++) {
-        setOwnProp(captured, readKeys[i]!, readVals[i]);
-      }
-      setOwnProp(captured, curKey, curVal);
-    };
 
     for (const k in value) {
       const rawV = value[k];
@@ -2207,7 +2786,7 @@ export class PersistentDatabase {
       }
       if (k === "_id") {
         if (rawV !== undefined && rawV !== existing._id) {
-          startCapture(k, rawV);
+          captured = buildPatchCaptured(readKeys, readVals, k, rawV);
           continue;
         }
         readKeys.push(k);
@@ -2216,7 +2795,7 @@ export class PersistentDatabase {
       }
       if (k === "_creationTime") {
         if (rawV !== undefined && rawV !== existing._creationTime) {
-          startCapture(k, rawV);
+          captured = buildPatchCaptured(readKeys, readVals, k, rawV);
           continue;
         }
         readKeys.push(k);
@@ -2228,7 +2807,7 @@ export class PersistentDatabase {
         k === "__proto__" ||
         !rawHasOwn.call(existing, k)
       ) {
-        startCapture(k, rawV);
+        captured = buildPatchCaptured(readKeys, readVals, k, rawV);
         continue;
       }
       const t = typeof rawV;
@@ -2271,7 +2850,7 @@ export class PersistentDatabase {
           nestedVals!.push(rawV);
         }
       } else {
-        startCapture(k, rawV);
+        captured = buildPatchCaptured(readKeys, readVals, k, rawV);
         continue;
       }
     }
@@ -2307,7 +2886,7 @@ export class PersistentDatabase {
       }
     }
 
-    const latestEntry = this._getRawEntry(actualTable, existing._id);
+    const latestEntry = this._getRawEntryResolved(actualTable, existing._id);
     if (latestEntry === null) {
       throw new Error(
         `Patch on non-existent document with ID "${existing._id}"`,
@@ -2329,10 +2908,10 @@ export class PersistentDatabase {
     this._validateDoc(actualTable, patched, !hadPending, true, !hadPending);
     checkMaxDocSize(actualTable, size);
     const entry = nestedChanged
-      ? buildDocEntry(patched as StoredDocument, size)
+      ? buildDocEntry(patched as StoredDocument, size, existingSlot)
       : {
           doc: patched as StoredDocument,
-          size,
+          sizeAndSlot: packSizeAndSlot(size, existingSlot),
           nestedKeys: existingEntry.nestedKeys,
         };
     this._lastWriteSize = size;
@@ -2356,6 +2935,7 @@ export class PersistentDatabase {
       const doc = fastBuild.doc!;
       const rawNestedKeys = fastBuild.nestedKeys;
       const baseSize = fastBuild.size;
+      const docSlot = fastBuild.docSlot;
       fastBuild.doc = null;
       fastBuild.nestedKeys = null;
       const _id = this._generateId(tableName, sharedCounters);
@@ -2365,7 +2945,7 @@ export class PersistentDatabase {
       checkMaxDocSize(tableName, size);
       const entry: DocEntry = {
         doc,
-        size,
+        sizeAndSlot: packSizeAndSlot(size, docSlot),
         nestedKeys: internNestedKeys(rawNestedKeys),
       };
       this._lastWriteSize = size;
@@ -2401,7 +2981,7 @@ export class PersistentDatabase {
       rawNestedKeys,
     );
 
-    this._lastWriteSize = entry.size;
+    this._lastWriteSize = unpackEntrySize(entry.sizeAndSlot);
     this._stageWrite(tableName, _id, entry, hadPending, null);
     return _id;
   }
@@ -2410,22 +2990,32 @@ export class PersistentDatabase {
     tableName: string | undefined,
     id: string,
     value: Record<string, Value | undefined>,
+    onReadExisting?: (size: number) => void,
+    onBeforeWrite?: () => void,
   ): void {
     this._validateId(tableName, id);
+    const resolvedTable = tableName ?? tableNameFromId(id);
+    const existingEntry = this._getRawEntryResolved(
+      resolvedTable,
+      id as DocumentId,
+    );
+    if (existingEntry !== null && onReadExisting !== undefined) {
+      onReadExisting(unpackEntrySize(existingEntry.sizeAndSlot));
+    }
     if (typeof value !== "object" || value === null || !isSimpleObject(value)) {
       throw new Error(
         `Invalid argument \`value\` in \`db.patch\`, expected object but got '${typeof value}': ${String(value)}`,
       );
     }
-
-    const existingEntry = this._getRawEntry(tableName, id);
-    this._recordGetOcc(tableName, id);
+    onBeforeWrite?.();
+    this._recordGetOccResolved(resolvedTable, id);
     if (existingEntry === null) {
       throw new Error(`Patch on non-existent document with ID "${id}"`);
     }
     const existing = existingEntry.doc;
+    const actualTable = resolvedTable!;
 
-    const fastRes = this._patchFast(value, existingEntry);
+    const fastRes = this._patchFast(value, existingEntry, actualTable);
     if (fastRes === FAST_BUILD_HIT) {
       return;
     }
@@ -2440,7 +3030,10 @@ export class PersistentDatabase {
     ) as Record<string, Value | undefined>;
     const patchHadPending = lastNormalizeMeta.hadPending;
 
-    const currentEntry = this._getRawEntry(tableName, id);
+    const currentEntry = this._getRawEntryResolved(
+      actualTable,
+      id as DocumentId,
+    );
     if (currentEntry === null) {
       throw new Error(`Patch on non-existent document with ID "${id}"`);
     }
@@ -2455,37 +3048,21 @@ export class PersistentDatabase {
     const existingIsFlat = currentEntry.nestedKeys === null;
 
     const patched: Record<string, Value> = {};
-    let newSize = currentEntry.size;
+    let newSize = unpackEntrySize(currentEntry.sizeAndSlot);
     let nestedKeys: string[] | null = null;
     let ei = 0;
     let pi = 0;
-
-    const copyExisting = (ek: string): void => {
-      const ev = currentDoc[ek]!;
-      setOwnProp(patched, ek, ev);
-      if (!existingIsFlat && isNestedFieldValue(ev)) {
-        if (nestedKeys === null) nestedKeys = [ek];
-        else nestedKeys.push(ek);
-      }
-    };
-
-    const addPatchField = (pk: string): void => {
-      if (pk === "_id" || pk === "_creationTime") return;
-      const pv = normalizedPatch[pk];
-      if (pv === undefined) return;
-      setOwnProp(patched, pk, pv);
-      newSize += pk.length + 1 + computeConvexValueSize(pv);
-      if (isNestedFieldValue(pv)) {
-        if (nestedKeys === null) nestedKeys = [pk];
-        else nestedKeys.push(pk);
-      }
-    };
 
     while (ei < eLen && pi < pLen) {
       const ek = existKeys[ei]!;
       const pk = patchKeys[pi]!;
       if (ek < pk) {
-        copyExisting(ek);
+        const ev = currentDoc[ek]!;
+        setOwnProp(patched, ek, ev);
+        if (!existingIsFlat && isNestedFieldValue(ev)) {
+          if (nestedKeys === null) nestedKeys = [ek];
+          else nestedKeys.push(ek);
+        }
         ei++;
       } else if (ek === pk) {
         if (pk === "_id" || pk === "_creationTime") {
@@ -2507,19 +3084,45 @@ export class PersistentDatabase {
         ei++;
         pi++;
       } else {
-        addPatchField(pk);
+        if (pk !== "_id" && pk !== "_creationTime") {
+          const pv = normalizedPatch[pk];
+          if (pv !== undefined) {
+            setOwnProp(patched, pk, pv);
+            newSize += pk.length + 1 + computeConvexValueSize(pv);
+            if (isNestedFieldValue(pv)) {
+              if (nestedKeys === null) nestedKeys = [pk];
+              else nestedKeys.push(pk);
+            }
+          }
+        }
         pi++;
       }
     }
 
     while (ei < eLen) {
-      copyExisting(existKeys[ei++]!);
+      const ek = existKeys[ei++]!;
+      const ev = currentDoc[ek]!;
+      setOwnProp(patched, ek, ev);
+      if (!existingIsFlat && isNestedFieldValue(ev)) {
+        if (nestedKeys === null) nestedKeys = [ek];
+        else nestedKeys.push(ek);
+      }
     }
     while (pi < pLen) {
-      addPatchField(patchKeys[pi++]!);
+      const pk = patchKeys[pi++]!;
+      if (pk !== "_id" && pk !== "_creationTime") {
+        const pv = normalizedPatch[pk];
+        if (pv !== undefined) {
+          setOwnProp(patched, pk, pv);
+          newSize += pk.length + 1 + computeConvexValueSize(pv);
+          if (isNestedFieldValue(pv)) {
+            if (nestedKeys === null) nestedKeys = [pk];
+            else nestedKeys.push(pk);
+          }
+        }
+      }
     }
 
-    const actualTable = tableNameFromId(currentDoc._id)!;
     const mightHavePending =
       patchHadPending || this._hasPendingInStack(actualTable, currentDoc._id);
     const docHasPending = patchHadPending
@@ -2533,7 +3136,7 @@ export class PersistentDatabase {
 
     const newEntry: DocEntry = {
       doc: patched as StoredDocument,
-      size: newSize,
+      sizeAndSlot: packSizeAndSlot(newSize, OVERFLOW_CLONE_SLOT),
       nestedKeys: internNestedKeys(nestedKeys),
     };
     this._lastWriteSize = newSize;
@@ -2550,30 +3153,43 @@ export class PersistentDatabase {
     tableName: string | undefined,
     id: string,
     value: Record<string, Value>,
+    onReadExisting?: (size: number) => void,
+    onBeforeWrite?: () => void,
   ): void {
     this._validateId(tableName, id);
+    const resolvedTable = tableName ?? tableNameFromId(id);
+    const existingEntry = this._getRawEntryResolved(
+      resolvedTable,
+      id as DocumentId,
+    );
+    if (existingEntry !== null && onReadExisting !== undefined) {
+      onReadExisting(unpackEntrySize(existingEntry.sizeAndSlot));
+    }
     if (typeof value !== "object" || value === null || !isSimpleObject(value)) {
       throw new Error(
         `Invalid argument \`value\` in \`db.replace\`, expected object but got '${typeof value}': ${String(value)}`,
       );
     }
-
-    const existingEntry = this._getRawEntry(tableName, id);
-    this._recordGetOcc(tableName, id);
+    onBeforeWrite?.();
+    this._recordGetOccResolved(resolvedTable, id);
     if (existingEntry === null) {
       throw new Error(`Replace on non-existent document with ID "${id}"`);
     }
     const existing = existingEntry.doc;
-    const actualTable = tableNameFromId(existing._id)!;
+    const actualTable = resolvedTable!;
 
     const fastRes = this._tryBuildDoc(actualTable, value, true, existing);
     if (fastRes === FAST_BUILD_HIT) {
       const doc = fastBuild.doc!;
       const rawNestedKeys = fastBuild.nestedKeys;
       const baseSize = fastBuild.size;
+      const docSlot = fastBuild.docSlot;
       fastBuild.doc = null;
       fastBuild.nestedKeys = null;
-      const currentEntry = this._getRawEntry(tableName, id);
+      const currentEntry = this._getRawEntryResolved(
+        actualTable,
+        id as DocumentId,
+      );
       if (currentEntry === null) {
         throw new Error(`Replace on non-existent document with ID "${id}"`);
       }
@@ -2584,7 +3200,7 @@ export class PersistentDatabase {
       checkMaxDocSize(actualTable, size);
       const entry: DocEntry = {
         doc,
-        size,
+        sizeAndSlot: packSizeAndSlot(size, docSlot),
         nestedKeys: internNestedKeys(rawNestedKeys),
       };
       this._lastWriteSize = size;
@@ -2611,7 +3227,10 @@ export class PersistentDatabase {
       delete normalized._creationTime;
     }
 
-    const currentEntry = this._getRawEntry(tableName, id);
+    const currentEntry = this._getRawEntryResolved(
+      actualTable,
+      id as DocumentId,
+    );
     if (currentEntry === null) {
       throw new Error(`Replace on non-existent document with ID "${id}"`);
     }
@@ -2629,7 +3248,7 @@ export class PersistentDatabase {
       rawNestedKeys,
     );
 
-    this._lastWriteSize = newEntry.size;
+    this._lastWriteSize = unpackEntrySize(newEntry.sizeAndSlot);
     this._stageWrite(
       actualTable,
       currentDoc._id,
@@ -2639,16 +3258,28 @@ export class PersistentDatabase {
     );
   }
 
-  delete(tableName: string | undefined, id: string): void {
+  delete(
+    tableName: string | undefined,
+    id: string,
+    onReadExisting?: (size: number) => void,
+    onBeforeWrite?: () => void,
+  ): void {
     this._validateId(tableName, id);
-    const existingEntry = this._getRawEntry(tableName, id);
-    this._recordGetOcc(tableName, id);
+    const resolvedTable = tableName ?? tableNameFromId(id);
+    const existingEntry = this._getRawEntryResolved(
+      resolvedTable,
+      id as DocumentId,
+    );
+    if (existingEntry !== null && onReadExisting !== undefined) {
+      onReadExisting(unpackEntrySize(existingEntry.sizeAndSlot));
+    }
+    onBeforeWrite?.();
+    this._recordGetOccResolved(resolvedTable, id);
     if (existingEntry === null) {
       throw new Error("Delete on non-existent doc");
     }
-    const actualTable = tableNameFromId(existingEntry.doc._id)!;
     this._stageWrite(
-      actualTable,
+      resolvedTable!,
       existingEntry.doc._id,
       null,
       false,
@@ -2689,7 +3320,7 @@ export class PersistentDatabase {
   }
 
   getCommittedFile(storageId: DocumentId): Blob | null {
-    if (this._tables.get("_storage")?.byId.get(storageId) === undefined) {
+    if (this._getTableState("_storage")?.byId.get(storageId) === undefined) {
       return null;
     }
     return this._storage.get(storageId) ?? null;
@@ -2763,7 +3394,7 @@ export class PersistentDatabase {
   private _getOrMaterializeByCreationTime(
     tableName: string,
   ): PersistentBTree<IndexKeyTuple, DocEntry> | null {
-    const tableState = this._tables.get(tableName);
+    const tableState = this._getTableState(tableName);
     if (tableState === undefined) {
       return null;
     }
@@ -2822,14 +3453,19 @@ export class PersistentDatabase {
     if (indexName === "by_creation_time") {
       return this._getOrMaterializeByCreationTime(tableName);
     }
-    const tableState = this._tables.get(tableName);
+    const tableState = this._getTableState(tableName);
     if (tableState === undefined) {
       return null;
     }
     const indexMeta = getCompiledIndexMeta(this._schema, tableName, indexName);
     if (indexMeta === null) {
       const extractor = compileIndexExtractor(fields);
-      return buildSortedIndexTree(tableState.byId, extractor, compareKeyTuples);
+      return buildSortedIndexTree(
+        tableState.byId,
+        extractor,
+        compareKeyTuples,
+        fields,
+      );
     }
     let tree = tableState.indexes?.get(indexMeta);
     if (tree !== undefined) {
@@ -2850,6 +3486,7 @@ export class PersistentDatabase {
           base.byId,
           indexMeta.extractor,
           indexMeta.comparator,
+          indexMeta.fields,
         );
         baseTree.freeze();
         if (base.indexes === null) {
@@ -2876,6 +3513,7 @@ export class PersistentDatabase {
       tableState.byId,
       indexMeta.extractor,
       indexMeta.comparator,
+      indexMeta.fields,
     );
     if (tableState.shared) {
       tree.freeze();
@@ -2892,7 +3530,7 @@ export class PersistentDatabase {
     tableName: string,
     fieldPath: string,
   ): PersistentBTree<IndexKeyTuple, DocEntry> | null {
-    const tableState = this._tables.get(tableName);
+    const tableState = this._getTableState(tableName);
     if (tableState === undefined) {
       return null;
     }
@@ -2900,8 +3538,14 @@ export class PersistentDatabase {
     if (tree !== undefined) {
       return tree;
     }
-    const extractor = compileIndexExtractor([fieldPath, "_id"]);
-    tree = buildSortedIndexTree(tableState.byId, extractor, compareKeyTuples);
+    const sfFields = [fieldPath, "_id"];
+    const extractor = compileIndexExtractor(sfFields);
+    tree = buildSortedIndexTree(
+      tableState.byId,
+      extractor,
+      compareKeyTuples,
+      sfFields,
+    );
     if (tableState.shared) {
       tree.freeze();
     }
@@ -3026,6 +3670,102 @@ export class PersistentDatabase {
     return new ArrayEntryStream(matching);
   }
 
+  private _canBypassOverlayMap(
+    tableName: string,
+    overlayMap: ReadonlyMap<DocumentId, DocEntry | null>,
+    extractor: IndexKeyExtractor,
+    comparator: IndexKeyComparator,
+    lower: BTreeBound<IndexKeyTuple> | null,
+    upper: BTreeBound<IndexKeyTuple> | null,
+  ): boolean {
+    if (
+      (lower === null && upper === null) ||
+      overlayMap.size > OVERLAY_BYPASS_MAX_ENTRIES
+    ) {
+      return false;
+    }
+    const committedById = this._getTableState(tableName)?.byId ?? null;
+    for (const [id, newEntry] of overlayMap) {
+      if (
+        newEntry !== null &&
+        keyInBounds(extractor(newEntry.doc), lower, upper, comparator)
+      ) {
+        return false;
+      }
+      if (committedById !== null) {
+        const oldEntry = committedById.get(id);
+        if (
+          oldEntry !== undefined &&
+          keyInBounds(extractor(oldEntry.doc), lower, upper, comparator)
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private _canBypassByIdOverlayMap(
+    overlayMap: ReadonlyMap<DocumentId, DocEntry | null>,
+    lowerId: BTreeBound<DocumentId> | null,
+    upperId: BTreeBound<DocumentId> | null,
+  ): boolean {
+    if (
+      (lowerId === null && upperId === null) ||
+      overlayMap.size > OVERLAY_BYPASS_MAX_ENTRIES
+    ) {
+      return false;
+    }
+    for (const id of overlayMap.keys()) {
+      const aboveLower =
+        lowerId === null ||
+        id > lowerId.key ||
+        (id === lowerId.key && lowerId.inclusive);
+      const belowUpper =
+        upperId === null ||
+        id < upperId.key ||
+        (id === upperId.key && upperId.inclusive);
+      if (aboveLower && belowUpper) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private _canBypassTableOverlay(
+    tableName: string,
+    indexName: string,
+    fields: readonly string[],
+    useByIdTree: boolean,
+    lower: BTreeBound<IndexKeyTuple> | null,
+    upper: BTreeBound<IndexKeyTuple> | null,
+  ): boolean {
+    if (lower === null && upper === null) {
+      return false;
+    }
+    const overlayInfo = this._collectTableOverlay(tableName);
+    if (overlayInfo === null) {
+      return true;
+    }
+    if (useByIdTree) {
+      return this._canBypassByIdOverlayMap(
+        overlayInfo.map,
+        toStringBound(lower),
+        toStringBound(upper),
+      );
+    }
+    const extractor = this._getIndexExtractor(tableName, indexName, fields);
+    const comparator = this._getIndexComparator(tableName, indexName);
+    return this._canBypassOverlayMap(
+      tableName,
+      overlayInfo.map,
+      extractor,
+      comparator,
+      lower,
+      upper,
+    );
+  }
+
   private _openMergedRangeStream(
     tableName: string,
     indexName: string,
@@ -3034,6 +3774,7 @@ export class PersistentDatabase {
     lower: BTreeBound<IndexKeyTuple> | null,
     upper: BTreeBound<IndexKeyTuple> | null,
     order: QueryOrder,
+    allowOverlayBypass = false,
   ): InternalEntryStream {
     if (isEmptyRange(lower, upper)) {
       return EMPTY_ENTRY_STREAM;
@@ -3050,6 +3791,24 @@ export class PersistentDatabase {
 
     const extractor = this._getIndexExtractor(tableName, indexName, fields);
     const comparator = this._getIndexComparator(tableName, indexName);
+
+    if (
+      allowOverlayBypass &&
+      this._canBypassOverlayMap(
+        tableName,
+        overlayInfo.map,
+        extractor,
+        comparator,
+        lower,
+        upper,
+      )
+    ) {
+      if (committedTree === null) {
+        return EMPTY_ENTRY_STREAM;
+      }
+      return committedTree.rangeSnapshot(lower, upper, order);
+    }
+
     const overlayStream = this._openOverlayStream(
       tableName,
       indexName,
@@ -3080,6 +3839,7 @@ export class PersistentDatabase {
     lowerId: BTreeBound<DocumentId> | null,
     upperId: BTreeBound<DocumentId> | null,
     order: QueryOrder,
+    allowOverlayBypass = false,
   ): InternalEntryStream {
     const lowerTuple: BTreeBound<IndexKeyTuple> | null =
       lowerId === null
@@ -3093,10 +3853,22 @@ export class PersistentDatabase {
       return EMPTY_ENTRY_STREAM;
     }
 
-    const byIdTree = this._tables.get(tableName)?.byId ?? null;
+    const byIdTree = this._getTableState(tableName)?.byId ?? null;
     const overlayInfo = this._collectTableOverlay(tableName);
 
     if (overlayInfo === null) {
+      if (byIdTree === null) {
+        return EMPTY_ENTRY_STREAM;
+      }
+      return new ByIdEntryStream(
+        byIdTree.rangeSnapshot(lowerId, upperId, order),
+      );
+    }
+
+    if (
+      allowOverlayBypass &&
+      this._canBypassByIdOverlayMap(overlayInfo.map, lowerId, upperId)
+    ) {
       if (byIdTree === null) {
         return EMPTY_ENTRY_STREAM;
       }
@@ -3140,6 +3912,7 @@ export class PersistentDatabase {
     query: QuerySpec,
     cursorLower: BTreeBound<IndexKeyTuple> | null,
     cursorUpper: BTreeBound<IndexKeyTuple> | null,
+    allowOverlayBypass = false,
   ): {
     tableName: string;
     sourceType: "FullTableScan" | "IndexRange" | "Search";
@@ -3174,6 +3947,7 @@ export class PersistentDatabase {
           cursorLower,
           cursorUpper,
           order,
+          allowOverlayBypass,
         );
         return {
           tableName,
@@ -3217,6 +3991,7 @@ export class PersistentDatabase {
             toStringBound(effLower),
             toStringBound(effUpper),
             order,
+            allowOverlayBypass,
           );
         } else {
           const committedTree = this._getOrMaterializeIndex(
@@ -3232,6 +4007,7 @@ export class PersistentDatabase {
             effLower,
             effUpper,
             order,
+            allowOverlayBypass,
           );
         }
 
@@ -3293,6 +4069,7 @@ export class PersistentDatabase {
             sfLower,
             sfUpper,
             "asc",
+            allowOverlayBypass,
           );
         } else {
           candidateBaseStream = this._openMergedByIdStream(
@@ -3300,10 +4077,22 @@ export class PersistentDatabase {
             toStringBound(cursorLower),
             toStringBound(cursorUpper),
             "asc",
+            allowOverlayBypass,
           );
         }
 
-        const compiledSearchFilters = source.filters.map(compileSearchFilter);
+        const compiledEqFilters: Array<(doc: StoredDocument) => boolean> = [];
+        const compiledTextFilters: Array<(doc: StoredDocument) => boolean> = [];
+        for (let i = 0; i < source.filters.length; i++) {
+          const f = source.filters[i]!;
+          if (f.type === "Eq") {
+            compiledEqFilters.push(compileSearchFilter(f));
+          } else {
+            compiledTextFilters.push(compileSearchFilter(f));
+          }
+        }
+        const compiledSearchFilters =
+          compiledEqFilters.concat(compiledTextFilters);
         const filteredSearchStream = new SearchFilterStream(
           candidateBaseStream,
           compiledSearchFilters,
@@ -3458,10 +4247,11 @@ export class PersistentDatabase {
               }
             }
             scanned += 1;
-            onRead?.(docEntry.doc, docEntry.size);
+            const docSize = unpackEntrySize(docEntry.sizeAndSlot);
+            onRead?.(docEntry.doc, docSize);
             if (profileEntry !== null) {
               profileEntry.rowsScanned += 1;
-              profileEntry.bytesRead += docEntry.size;
+              profileEntry.bytesRead += docSize;
             }
             let passedAll = true;
             for (let s = 0; s < stages.length; s++) {
@@ -3477,7 +4267,7 @@ export class PersistentDatabase {
               if (profileEntry !== null) {
                 profileEntry.rowsReturned += 1;
               }
-              lastDocSize = docEntry.size;
+              lastDocSize = docSize;
               return { value: cloneDocEntry(docEntry), done: false };
             }
           }
@@ -3514,17 +4304,18 @@ export class PersistentDatabase {
             }
           }
           scanned += 1;
-          onRead?.(docEntry.doc, docEntry.size);
+          const docSize = unpackEntrySize(docEntry.sizeAndSlot);
+          onRead?.(docEntry.doc, docSize);
           if (profileEntry !== null) {
             profileEntry.rowsScanned += 1;
-            profileEntry.bytesRead += docEntry.size;
+            profileEntry.bytesRead += docSize;
           }
           if (filterFn === null || filterFn(docEntry.doc)) {
             returned += 1;
             if (profileEntry !== null) {
               profileEntry.rowsReturned += 1;
             }
-            lastDocSize = docEntry.size;
+            lastDocSize = docSize;
             return { value: cloneDocEntry(docEntry), done: false };
           }
         }
@@ -3662,7 +4453,8 @@ export class PersistentDatabase {
         source.type === "FullTableScan"
           ? source.tableName
           : splitTableAndIndex(source.indexName)[0];
-      if (!this._hasUncommittedWritesForTable(tableName)) {
+      const hasUncommitted = this._hasUncommittedWritesForTable(tableName);
+      if (!hasUncommitted || source.type === "IndexRange") {
         const parsedOps = parseQueryOperators(query.operators);
         if (parsedOps.stages === null) {
           const { filterFn, limit, zeroLimit } = parsedOps;
@@ -3700,123 +4492,139 @@ export class PersistentDatabase {
               (upper === null || typeof upper.key[0] === "string");
           }
 
-          let profileEntry: QueryProfileEntry | null = null;
-          if (profileOut !== undefined) {
-            profileEntry = {
-              componentPath: this._componentPath,
-              tableName,
-              sourceType,
-              indexName,
-              rowsScanned: 0,
-              rowsReturned: 0,
-              bytesRead: 0,
-            };
-            profileOut.push(profileEntry);
-          }
-
-          if (zeroLimit || (limit !== null && !(limit > 0))) {
-            return [];
-          }
-
-          const out: StoredDocument[] = [];
-          const recordOcc = this._isRecordingOcc();
-          let scanned = 0;
-          let returned = 0;
-          let lastScannedKey: IndexKeyTuple | null = null;
-          let exhausted = false;
-
-          try {
-            if (isEmptyRange(lower, upper)) {
-              exhausted = true;
-            } else if (useByIdTree) {
-              const byId = this._tables.get(tableName)?.byId;
-              if (byId === undefined) {
-                exhausted = true;
-              } else {
-                exhausted = byId.forEachRange(
-                  toStringBound(lower),
-                  toStringBound(upper),
-                  order,
-                  (id, entry) => {
-                    if (recordOcc) {
-                      lastScannedKey = [id];
-                    }
-                    scanned += 1;
-                    onRead?.(entry.doc, entry.size);
-                    if (profileEntry !== null) {
-                      profileEntry.rowsScanned += 1;
-                      profileEntry.bytesRead += entry.size;
-                    }
-                    if (filterFn === null || filterFn(entry.doc)) {
-                      returned += 1;
-                      if (profileEntry !== null) {
-                        profileEntry.rowsReturned += 1;
-                      }
-                      out.push(cloneDocEntry(entry));
-                      if (limit !== null && !(returned < limit)) {
-                        return false;
-                      }
-                    }
-                    if (maxDocsRead !== undefined && scanned >= maxDocsRead) {
-                      return false;
-                    }
-                    return true;
-                  },
-                );
-              }
-            } else {
-              const tree = this._getOrMaterializeIndex(
+          const canDirectScan =
+            !hasUncommitted ||
+            ((limit === null || limit > 2) &&
+              this._canBypassTableOverlay(
                 tableName,
                 occIndexName,
                 fields,
-              );
-              if (tree === null) {
-                exhausted = true;
-              } else {
-                exhausted = tree.forEachRange(
-                  lower,
-                  upper,
-                  order,
-                  (key, entry) => {
-                    if (recordOcc) {
-                      lastScannedKey = key;
-                    }
-                    scanned += 1;
-                    onRead?.(entry.doc, entry.size);
-                    if (profileEntry !== null) {
-                      profileEntry.rowsScanned += 1;
-                      profileEntry.bytesRead += entry.size;
-                    }
-                    if (filterFn === null || filterFn(entry.doc)) {
-                      returned += 1;
-                      if (profileEntry !== null) {
-                        profileEntry.rowsReturned += 1;
-                      }
-                      out.push(cloneDocEntry(entry));
-                      if (limit !== null && !(returned < limit)) {
-                        return false;
-                      }
-                    }
-                    if (maxDocsRead !== undefined && scanned >= maxDocsRead) {
-                      return false;
-                    }
-                    return true;
-                  },
-                );
-              }
-            }
-            return out;
-          } finally {
-            if (recordOcc) {
-              this._recordFastSeekOcc(
-                tableName,
-                occIndexName,
-                fields,
-                order,
+                useByIdTree,
                 lower,
                 upper,
-                exhausted ? null : lastScannedKey,
-              );
+              ));
+
+          if (canDirectScan) {
+            let profileEntry: QueryProfileEntry | null = null;
+            if (profileOut !== undefined) {
+              profileEntry = {
+                componentPath: this._componentPath,
+                tableName,
+                sourceType,
+                indexName,
+                rowsScanned: 0,
+                rowsReturned: 0,
+                bytesRead: 0,
+              };
+              profileOut.push(profileEntry);
+            }
+
+            if (zeroLimit || (limit !== null && !(limit > 0))) {
+              return [];
+            }
+
+            const out: StoredDocument[] = [];
+            const recordOcc = this._isRecordingOcc();
+            let scanned = 0;
+            let returned = 0;
+            let lastScannedKey: IndexKeyTuple | null = null;
+            let exhausted = false;
+
+            try {
+              if (isEmptyRange(lower, upper)) {
+                exhausted = true;
+              } else if (useByIdTree) {
+                const byId = this._getTableState(tableName)?.byId;
+                if (byId === undefined) {
+                  exhausted = true;
+                } else {
+                  exhausted = byId.forEachRange(
+                    toStringBound(lower),
+                    toStringBound(upper),
+                    order,
+                    (id, entry) => {
+                      if (recordOcc) {
+                        lastScannedKey = [id];
+                      }
+                      scanned += 1;
+                      const entrySize = unpackEntrySize(entry.sizeAndSlot);
+                      onRead?.(entry.doc, entrySize);
+                      if (profileEntry !== null) {
+                        profileEntry.rowsScanned += 1;
+                        profileEntry.bytesRead += entrySize;
+                      }
+                      if (filterFn === null || filterFn(entry.doc)) {
+                        returned += 1;
+                        if (profileEntry !== null) {
+                          profileEntry.rowsReturned += 1;
+                        }
+                        out.push(cloneDocEntry(entry));
+                        if (limit !== null && !(returned < limit)) {
+                          return false;
+                        }
+                      }
+                      if (maxDocsRead !== undefined && scanned >= maxDocsRead) {
+                        return false;
+                      }
+                      return true;
+                    },
+                  );
+                }
+              } else {
+                const tree = this._getOrMaterializeIndex(
+                  tableName,
+                  occIndexName,
+                  fields,
+                );
+                if (tree === null) {
+                  exhausted = true;
+                } else {
+                  exhausted = tree.forEachRange(
+                    lower,
+                    upper,
+                    order,
+                    (key, entry) => {
+                      if (recordOcc) {
+                        lastScannedKey = key;
+                      }
+                      scanned += 1;
+                      const entrySize = unpackEntrySize(entry.sizeAndSlot);
+                      onRead?.(entry.doc, entrySize);
+                      if (profileEntry !== null) {
+                        profileEntry.rowsScanned += 1;
+                        profileEntry.bytesRead += entrySize;
+                      }
+                      if (filterFn === null || filterFn(entry.doc)) {
+                        returned += 1;
+                        if (profileEntry !== null) {
+                          profileEntry.rowsReturned += 1;
+                        }
+                        out.push(cloneDocEntry(entry));
+                        if (limit !== null && !(returned < limit)) {
+                          return false;
+                        }
+                      }
+                      if (maxDocsRead !== undefined && scanned >= maxDocsRead) {
+                        return false;
+                      }
+                      return true;
+                    },
+                  );
+                }
+              }
+              return out;
+            } finally {
+              if (recordOcc) {
+                this._recordFastSeekOcc(
+                  tableName,
+                  occIndexName,
+                  fields,
+                  order,
+                  lower,
+                  upper,
+                  exhausted ? null : lastScannedKey,
+                );
+              }
             }
           }
         }
@@ -3867,7 +4675,7 @@ export class PersistentDatabase {
       let docEntry: DocEntry | null = null;
       if (!isEmptyRange(fast.lower, fast.upper)) {
         if (fast.useByIdTree) {
-          const byId = this._tables.get(fast.tableName)?.byId ?? null;
+          const byId = this._getTableState(fast.tableName)?.byId ?? null;
           const found =
             byId !== null
               ? byId.seekFirst(
@@ -3923,13 +4731,14 @@ export class PersistentDatabase {
         this._lastReadSize = 0;
         return null;
       }
-      onRead?.(docEntry.doc, docEntry.size);
+      const docSize = unpackEntrySize(docEntry.sizeAndSlot);
+      onRead?.(docEntry.doc, docSize);
       if (profileEntry !== null) {
         profileEntry.rowsScanned = 1;
         profileEntry.rowsReturned = 1;
-        profileEntry.bytesRead = docEntry.size;
+        profileEntry.bytesRead = docSize;
       }
-      this._lastReadSize = docEntry.size;
+      this._lastReadSize = docSize;
       return cloneDocEntry(docEntry);
     }
 
@@ -3990,7 +4799,7 @@ export class PersistentDatabase {
       let key2: IndexKeyTuple | null = null;
       if (!isEmptyRange(fast.lower, fast.upper)) {
         if (fast.useByIdTree) {
-          const byId = this._tables.get(fast.tableName)?.byId ?? null;
+          const byId = this._getTableState(fast.tableName)?.byId ?? null;
           const pair =
             byId !== null
               ? byId.seekFirstTwo(
@@ -4052,24 +4861,26 @@ export class PersistentDatabase {
         this._lastReadSize = 0;
         return null;
       }
-      onRead?.(entry1.doc, entry1.size);
+      const size1 = unpackEntrySize(entry1.sizeAndSlot);
+      onRead?.(entry1.doc, size1);
       if (profileEntry !== null) {
         profileEntry.rowsScanned = 1;
         profileEntry.rowsReturned = 1;
-        profileEntry.bytesRead = entry1.size;
+        profileEntry.bytesRead = size1;
       }
       if (entry2 !== null) {
-        onRead?.(entry2.doc, entry2.size);
+        const size2 = unpackEntrySize(entry2.sizeAndSlot);
+        onRead?.(entry2.doc, size2);
         if (profileEntry !== null) {
           profileEntry.rowsScanned = 2;
           profileEntry.rowsReturned = 2;
-          profileEntry.bytesRead += entry2.size;
+          profileEntry.bytesRead += size2;
         }
         throw new Error(
           `unique() query returned more than one result from table ${tableNameForError}:\n [${entry1.doc._id}, ${entry2.doc._id}, ...]`,
         );
       }
-      this._lastReadSize = entry1.size;
+      this._lastReadSize = size1;
       return cloneDocEntry(entry1);
     }
 
@@ -4159,7 +4970,7 @@ export class PersistentDatabase {
       query.operators.length === 0 &&
       !this._hasUncommittedWritesForTable(source.tableName)
     ) {
-      const tableState = this._tables.get(source.tableName);
+      const tableState = this._getTableState(source.tableName);
       const total = tableState !== undefined ? tableState.byId.size : 0;
       if (this._isRecordingOcc()) {
         this._pushOccInterval({
@@ -4187,17 +4998,27 @@ export class PersistentDatabase {
 
     if (source.type === "IndexRange" && query.operators.length === 0) {
       const [tableName, indexName] = splitTableAndIndex(source.indexName);
-      if (!this._hasUncommittedWritesForTable(tableName)) {
-        const fields = this.getIndexFields(tableName, indexName);
-        validateIndexRangeExpression(source.range, fields);
-        const { lower, upper } = buildIndexRangeBounds(source.range, fields);
+      const fields = this.getIndexFields(tableName, indexName);
+      validateIndexRangeExpression(source.range, fields);
+      const { lower, upper } = buildIndexRangeBounds(source.range, fields);
+      const useByIdTree =
+        indexName === "by_id" &&
+        (lower === null || typeof lower.key[0] === "string") &&
+        (upper === null || typeof upper.key[0] === "string");
+      if (
+        !this._hasUncommittedWritesForTable(tableName) ||
+        this._canBypassTableOverlay(
+          tableName,
+          indexName,
+          fields,
+          useByIdTree,
+          lower,
+          upper,
+        )
+      ) {
         let total: number;
-        if (
-          indexName === "by_id" &&
-          (lower === null || typeof lower.key[0] === "string") &&
-          (upper === null || typeof upper.key[0] === "string")
-        ) {
-          const byId = this._tables.get(tableName)?.byId ?? null;
+        if (useByIdTree) {
+          const byId = this._getTableState(tableName)?.byId ?? null;
           total =
             byId !== null
               ? byId.countRange(toStringBound(lower), toStringBound(upper))
@@ -4294,7 +5115,7 @@ export class PersistentDatabase {
       }
     }
 
-    const plan = this._resolveQueryPlan(query, cursorLower, cursorUpper);
+    const plan = this._resolveQueryPlan(query, cursorLower, cursorUpper, true);
 
     if (cursor === "_end_cursor") {
       plan.sourceStream.close();
@@ -4383,7 +5204,7 @@ export class PersistentDatabase {
           checkSearchCandidateLimit(query.source, rowsRead);
         }
 
-        const docSize = docEntry.size;
+        const docSize = unpackEntrySize(docEntry.sizeAndSlot);
         onRead?.(doc, docSize);
         rowsRead += 1;
         bytesRead += docSize;
@@ -4473,7 +5294,7 @@ export class PersistentDatabase {
     }
 
     if (pageStatus === "SplitRequired" && scannedKeys.length >= 2) {
-      const midIdx = Math.floor((scannedKeys.length - 1) / 2);
+      const midIdx = RawMath.floor((scannedKeys.length - 1) / 2);
       splitCursor = encodeCursorFromKey(scannedKeys[midIdx]!);
     } else if (
       pageStatus === null &&
@@ -4481,7 +5302,7 @@ export class PersistentDatabase {
       scannedKeys.length >= 2
     ) {
       pageStatus = "SplitRecommended";
-      const midIdx = Math.floor((scannedKeys.length - 1) / 2);
+      const midIdx = RawMath.floor((scannedKeys.length - 1) / 2);
       splitCursor = encodeCursorFromKey(scannedKeys[midIdx]!);
     }
 
@@ -4499,10 +5320,20 @@ export class PersistentDatabase {
     vector: number[],
     expressions: VectorFilterExpr | VectorFilterExpr[] | null,
     limit: number,
+    includeUncommitted = false,
   ): VectorSearchResult[] {
     const [tableName, indexName] = splitTableAndIndex(tableAndIndexName);
 
-    const stream = this._openMergedByIdStream(tableName, null, null, "asc");
+    let stream: InternalEntryStream;
+    if (includeUncommitted) {
+      stream = this._openMergedByIdStream(tableName, null, null, "asc");
+    } else {
+      const byIdTree = this._getTableState(tableName)?.byId ?? null;
+      stream =
+        byIdTree !== null
+          ? new ByIdEntryStream(byIdTree.rangeSnapshot(null, null, "asc"))
+          : EMPTY_ENTRY_STREAM;
+    }
     const docsIter: Iterable<StoredDocument> = {
       [Symbol.iterator](): Iterator<StoredDocument> {
         return {
@@ -4544,6 +5375,9 @@ export class PersistentDatabase {
   }
 
   snapshot(): ComponentDbSnapshot {
+    if (this._tableOverlayName !== null) {
+      this._materializeTableOverlay();
+    }
     for (const tableState of this._tables.values()) {
       freezeTableState(tableState);
     }
@@ -4582,6 +5416,8 @@ export class PersistentDatabase {
     const state = snapshot.state;
     this._tables = state.tables;
     this._tablesShared = true;
+    this._tableOverlayName = null;
+    this._tableOverlayState = null;
     this._storage = state.storage;
     this._storageShared = true;
     this._nextDocIds = state.nextDocIds;

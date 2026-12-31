@@ -3472,4 +3472,277 @@ describe("global proxy robustness, late index mutation, race args isolation, dyn
       t.dispose();
     }
   });
+
+  test("vectorSearch isolates uncommitted writes across concurrent, nested, and detached actions", async () => {
+    const schema = defineSchema({
+      embeddings: defineTable({
+        label: v.string(),
+        vec: v.array(v.float64()),
+      }).vectorIndex("by_vec", {
+        vectorField: "vec",
+        dimensions: 2,
+        filterFields: ["label"],
+      }),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      const committedId = await t.run((ctx) =>
+        ctx.db.insert("embeddings", { label: "committed", vec: [1, 0] }),
+      );
+
+      let markInserted!: () => void;
+      const inserted = new Promise<void>((resolve) => {
+        markInserted = resolve;
+      });
+      let releaseMut!: () => void;
+      const mutGate = new Promise<void>((resolve) => {
+        releaseMut = resolve;
+      });
+
+      const failingMut = t.mutation(async (ctx) => {
+        await ctx.db.insert("embeddings", { label: "dirty", vec: [1, 0] });
+        markInserted();
+        await mutGate;
+        throw new Error("rollback dirty write");
+      });
+
+      await inserted;
+      const concurrentResults = await t.action((ctx) =>
+        ctx.vectorSearch("embeddings", "by_vec", {
+          vector: [1, 0],
+          limit: 10,
+        }),
+      );
+      expect(concurrentResults.map((r) => r._id)).toEqual([committedId]);
+
+      releaseMut();
+      await expect(failingMut).rejects.toThrow("rollback dirty write");
+
+      let releaseDetached!: () => void;
+      const detachedGate = new Promise<void>((resolve) => {
+        releaseDetached = resolve;
+      });
+      let detachedActionPromise!: Promise<Array<{ _id: string; _score: number }>>;
+      let nestedSeenIds: string[] = [];
+
+      await expect(
+        t.run(async (ctx) => {
+          const ownId = await ctx.db.insert("embeddings", {
+            label: "nested-own",
+            vec: [1, 0],
+          });
+          const nestedRes = await t.action((actionCtx) =>
+            actionCtx.vectorSearch("embeddings", "by_vec", {
+              vector: [1, 0],
+              limit: 10,
+            }),
+          );
+          nestedSeenIds = nestedRes.map((r) => r._id);
+          expect(nestedSeenIds).toContain(ownId);
+          expect(nestedSeenIds).toContain(committedId);
+
+          detachedActionPromise = t.action(async (actionCtx) => {
+            await detachedGate;
+            return await actionCtx.vectorSearch("embeddings", "by_vec", {
+              vector: [1, 0],
+              limit: 10,
+            });
+          });
+          throw new Error("abort outer t.run");
+        }),
+      ).rejects.toThrow("abort outer t.run");
+
+      releaseDetached();
+      const detachedResults = await detachedActionPromise;
+      expect(detachedResults.map((r) => r._id)).toEqual([committedId]);
+
+      const tieIds = await t.run(async (ctx) => {
+        const a = await ctx.db.insert("embeddings", { label: "tie", vec: [0, 1] });
+        const b = await ctx.db.insert("embeddings", { label: "tie", vec: [0, 1] });
+        const c = await ctx.db.insert("embeddings", { label: "tie", vec: [0, 1] });
+        return [a, b, c];
+      });
+      const tieTop2 = await t.action((ctx) =>
+        ctx.vectorSearch("embeddings", "by_vec", {
+          vector: [0, 1],
+          limit: 2,
+          filter: (q) => q.eq("label", "tie"),
+        }),
+      );
+      expect(tieTop2.map((r) => r._id)).toEqual([tieIds[0], tieIds[1]]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("out-of-range write overlay bypass preserves results and OCC conflicts", async () => {
+    const schema = defineSchema({
+      records: defineTable({
+        org: v.string(),
+        val: v.number(),
+      }).index("by_org", ["org"]),
+    });
+    const t = convexTest(schema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      const seeded = await t.run(async (ctx) => {
+        const orgA: string[] = [];
+        const orgB: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          orgA.push(await ctx.db.insert("records", { org: "A", val: i }));
+        }
+        for (let i = 0; i < 4; i++) {
+          orgB.push(await ctx.db.insert("records", { org: "B", val: i }));
+        }
+        return { orgA, orgB };
+      });
+
+      const unrelatedRes = await t.run(async (ctx) => {
+        await ctx.db.insert("records", { org: "C", val: 99 });
+        await ctx.db.patch(seeded.orgB[0] as any, { org: "D", val: 50 });
+        await ctx.db.delete(seeded.orgB[1] as any);
+
+        const col = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .collect();
+        const taken = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .take(4);
+        const page = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .paginate({ cursor: null, numItems: 3 });
+        return {
+          colVals: col.map((d) => d.val),
+          takenVals: taken.map((d) => d.val),
+          pageVals: page.page.map((d) => d.val),
+        };
+      });
+      expect(unrelatedRes.colVals).toEqual([0, 1, 2, 3, 4, 5]);
+      expect(unrelatedRes.takenVals).toEqual([0, 1, 2, 3]);
+      expect(unrelatedRes.pageVals).toEqual([0, 1, 2]);
+
+      const inRangeRes = await t.run(async (ctx) => {
+        await ctx.db.delete(seeded.orgA[0] as any);
+        await ctx.db.patch(seeded.orgA[1] as any, { org: "Z" });
+        await ctx.db.patch(seeded.orgB[2] as any, { org: "A", val: 77 });
+
+        const col = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .collect();
+        const taken = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .take(4);
+        const page = await ctx.db
+          .query("records")
+          .withIndex("by_org", (q) => q.eq("org", "A"))
+          .paginate({ cursor: null, numItems: 10 });
+        return {
+          colVals: col.map((d) => d.val),
+          takenVals: taken.map((d) => d.val),
+          pageVals: page.page.map((d) => d.val),
+        };
+      });
+      expect(inRangeRes.colVals).toEqual([2, 3, 4, 5, 77]);
+      expect(inRangeRes.takenVals).toEqual([2, 3, 4, 5]);
+      expect(inRangeRes.pageVals).toEqual([2, 3, 4, 5, 77]);
+
+      const raceResult = await t.race([
+        async (ctx) => {
+          await ctx.db.insert("records", { org: "A", val: 100 });
+          return "writer";
+        },
+        async (ctx) => {
+          await ctx.db.insert("records", { org: "X", val: 1 });
+          const rows = await ctx.db
+            .query("records")
+            .withIndex("by_org", (q) => q.eq("org", "A"))
+            .collect();
+          return rows.length;
+        },
+      ]);
+      expect(raceResult.committed).toHaveLength(1);
+      expect(raceResult.conflicts).toHaveLength(1);
+      expect(raceResult.conflicts[0]!.index).toBe(1);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("vectorSearch handles NaN, non-positive, fractional, and Infinity limits while preserving dimension checks", async () => {
+    const vecSchema = defineSchema({
+      vecs: defineTable({
+        embedding: v.array(v.number()),
+        tag: v.string(),
+      }).vectorIndex("by_emb", {
+        vectorField: "embedding",
+        dimensions: 3,
+      }),
+    });
+    const t = convexTest(vecSchema, {
+      "./convex/_generated/api.js": async () => ({}),
+    });
+    try {
+      await t.run(async (ctx) => {
+        await ctx.db.insert("vecs", { embedding: [1, 0, 0], tag: "a" });
+        await ctx.db.insert("vecs", { embedding: [0.9, 0.1, 0], tag: "b" });
+        await ctx.db.insert("vecs", { embedding: [0.8, 0.2, 0], tag: "c" });
+        await ctx.db.insert("vecs", { embedding: [0.7, 0.3, 0], tag: "d" });
+      });
+
+      const nanRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", {
+          vector: [1, 0, 0],
+          limit: Number.NaN,
+        }),
+      );
+      expect(nanRes).toEqual([]);
+
+      const zeroRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", { vector: [1, 0, 0], limit: 0 }),
+      );
+      expect(zeroRes).toEqual([]);
+
+      const negRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", { vector: [1, 0, 0], limit: -3 }),
+      );
+      expect(negRes).toEqual([]);
+
+      const subOneRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", { vector: [1, 0, 0], limit: 0.5 }),
+      );
+      expect(subOneRes).toEqual([]);
+
+      const fracRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", { vector: [1, 0, 0], limit: 2.5 }),
+      );
+      expect(fracRes).toHaveLength(2);
+
+      const infRes = await t.action((ctx) =>
+        ctx.vectorSearch("vecs", "by_emb", {
+          vector: [1, 0, 0],
+          limit: Number.POSITIVE_INFINITY,
+        }),
+      );
+      expect(infRes).toHaveLength(4);
+
+      await expect(
+        t.action((ctx) =>
+          ctx.vectorSearch("vecs", "by_emb", {
+            vector: [1, 0],
+            limit: Number.NaN,
+          }),
+        ),
+      ).rejects.toThrow("Expected a vector with dimensions 3, received 2.");
+    } finally {
+      t.dispose();
+    }
+  });
 });

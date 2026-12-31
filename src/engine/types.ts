@@ -12,7 +12,7 @@ export type StoredDocument = Record<string, Value> & {
 
 export interface DocEntry {
   readonly doc: StoredDocument;
-  readonly size: number;
+  readonly sizeAndSlot: number;
   readonly nestedKeys: readonly string[] | null;
 }
 
@@ -156,5 +156,8 @@ export interface QueryStreamCursor {
 
 export type SharedCounters = {
   nextDocIds: Map<string, number>;
+  nextDocIdsShared?: boolean;
+  overlayTable?: string | null;
+  overlayNext?: number;
   lastCreationTime: number;
 };

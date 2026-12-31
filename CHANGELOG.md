@@ -5,6 +5,32 @@ All notable changes to `convex-sim` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 `convex-sim` uses `<convexMajor>.<convexMinor>.<ourPatch>` versioning: `MAJOR.MINOR` tracks the targeted `convex` SDK minor release, and `PATCH` increments for `convex-sim` fixes and upstream `convex-test` conformance updates.
 
+## [1.52.3] - 2026-12-31
+
+### Performance & Memory
+
+- **64-arm CSP-safe `CloneObjectIC` sharding and bitpacked `DocEntry.sizeAndSlot` (`src/engine/values.ts`, `src/engine/types.ts`, `src/engine/database.ts`):**
+  - Sharded hot `{ ...src }` object cloning across four dedicated 64-arm lexical switch helpers (63 polymorphic slots + overflow arm 63, covering up to 252 shapes without megamorphic V8 IC cliffs; up to `-34%` faster on 64-270 table schemas) and bitpacked the clone slot into `DocEntry.sizeAndSlot` with zero extra bytes per document (safe for system table documents above 1 MiB / 16 MiB).
+  - Hoisted cold fallback closures out of `_tryBuildDoc`, `_patchFast`, `buildDocFromCapturedAndShape`, and `patch` to keep hot write-path variables out of heap closure contexts.
+- **Prefix-bucketed index materialization, out-of-range write overlay bypass, and faster queries/writes (`src/engine/database.ts`, `src/engine/btree.ts`, `src/engine/filters.ts`, `src/harness/context.ts`):**
+  - Added prefix-bucketed bulk index construction (`buildSortedIndexTree`) with exact Convex UTF-8 string ordering, in-pass `_creationTime` monotonicity checks, and stable typed-array sub-sorting.
+  - Added an out-of-range uncommitted write overlay bypass (`<= 8` entries, checking both old and new keys) for `collect()`, `take(n > 2)`, `paginate()`, and `count()`.
+  - Eliminated redundant `tableNameFromId` and `trackExistingDocRead` lookups on `patch()`, `replace()`, and `delete()` via `onReadExisting` and `StringBTree.setAndGetPrev()` / `deleteAndGetPrev()`.
+  - Evaluated `withSearchIndex` equality filters before tokenizing search text, replaced full sort in `vectorSearch` with an exact size-`k` min-heap, and replaced bare `Math.*` calls on hot paths with captured `RawMath`.
+- **Lower per-fork memory and faster snapshots (`src/engine/btree.ts`, `src/engine/database.ts`, `src/harness/runtime.ts`, `src/harness/scheduler.ts`):**
+  - Replaced array-spread/slice copies in non-owned B+Tree mutations with exact-size copy loops, made untouched component databases and empty schedulers lazy on `fork()`, and added 1-slot CoW overlays for `_tables` and `SharedCounters.nextDocIds` (`-18%` retained bytes per live fork on 500-fork suites), automatically materializing the `_tables` overlay when a table shrinks significantly or is wiped so deleted rows are not retained.
+
+### Fixed
+
+- **Scheduler `finishAllScheduledFunctions` idle-spin regression (`src/harness/scheduler.ts`, `src/harness/context.ts`):**
+  - Fixed a `v1.52.1` regression where `finishAllScheduledFunctions()` spun 20 real `setTimeout(..., 0)` OS timer turns whenever far-future real-timer jobs (e.g. 10s-300s cleanup timers) remained pending after immediate jobs finished (`~2.7x` faster on `get-convex/agent` `durable.test.ts` vs `v1.52.2`). Preserves full idle-turn behavior for fake-timer jobs, near-expiry real timers (`<= 250 ms`), and concurrent in-flight transactions.
+  - Persisted original host `setTimeout`, `clearTimeout`, and `Date.now` bindings on the global isolation state so calling `vi.resetModules()` while `vi.useFakeTimers()` is active never corrupts real-timer detection or causes hangs after `vi.useRealTimers()`.
+- **Vector search isolation and limit edge cases (`src/engine/database.ts`, `src/engine/filters.ts`, `src/harness/fastCtx.ts`, `DEFAULTS.md`):**
+  - Restricted `ctx.vectorSearch()` inside actions to committed documents only (matching `convex-local-backend` and preventing dirty reads from concurrent uncommitted mutations), while keeping uncommitted reads visible inside mutation transactions.
+  - Normalized `NaN`, non-positive, fractional, and `Infinity` `limit` values in `ctx.vectorSearch()` to match `Array.prototype.slice` semantics while preserving dimension-mismatch validation.
+- **Lazy scheduler error parity (`src/harness/runtime.ts`):**
+  - Preserved `drainScheduled` errors from `settleScheduledFunctions(t)` when called on a disposed instance or inside an active transaction even if no jobs were previously scheduled.
+
 ## [1.52.2] - 2026-12-26
 
 ### Performance & Memory

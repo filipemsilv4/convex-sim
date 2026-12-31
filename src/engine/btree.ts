@@ -67,6 +67,109 @@ function emptyCursor<K, V>(): BTreeRangeCursor<K, V> {
   return EMPTY_BTREE_CURSOR as BTreeRangeCursor<K, V>;
 }
 
+function copyExact<T>(src: readonly T[]): T[] {
+  const len = src.length;
+  const out = new Array<T>(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = src[i]!;
+  }
+  return out;
+}
+
+function copyExactSlice<T>(src: readonly T[], start: number, end: number): T[] {
+  const len = end - start;
+  const out = new Array<T>(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = src[start + i]!;
+  }
+  return out;
+}
+
+function copyExactReplace<T>(src: readonly T[], idx: number, item: T): T[] {
+  const len = src.length;
+  const out = new Array<T>(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = src[i]!;
+  }
+  out[idx] = item;
+  return out;
+}
+
+function copyExactInsert<T>(src: readonly T[], idx: number, item: T): T[] {
+  const len = src.length;
+  const out = new Array<T>(len + 1);
+  for (let i = 0; i < idx; i++) {
+    out[i] = src[i]!;
+  }
+  out[idx] = item;
+  for (let i = idx; i < len; i++) {
+    out[i + 1] = src[i]!;
+  }
+  return out;
+}
+
+function copyExactInsertChild<T>(
+  src: readonly T[],
+  idx: number,
+  leftItem: T,
+  rightItem: T,
+): T[] {
+  const len = src.length;
+  const out = new Array<T>(len + 1);
+  for (let i = 0; i < idx; i++) {
+    out[i] = src[i]!;
+  }
+  out[idx] = leftItem;
+  out[idx + 1] = rightItem;
+  for (let i = idx + 1; i < len; i++) {
+    out[i + 1] = src[i]!;
+  }
+  return out;
+}
+
+function copyExactRemove<T>(src: readonly T[], idx: number): T[] {
+  const len = src.length;
+  const out = new Array<T>(len - 1);
+  for (let i = 0; i < idx; i++) {
+    out[i] = src[i]!;
+  }
+  for (let i = idx + 1; i < len; i++) {
+    out[i - 1] = src[i]!;
+  }
+  return out;
+}
+
+function copyExactConcat<T>(left: readonly T[], right: readonly T[]): T[] {
+  const lLen = left.length;
+  const rLen = right.length;
+  const out = new Array<T>(lLen + rLen);
+  for (let i = 0; i < lLen; i++) {
+    out[i] = left[i]!;
+  }
+  for (let i = 0; i < rLen; i++) {
+    out[lLen + i] = right[i]!;
+  }
+  return out;
+}
+
+function copyExactConcatWithSep<T>(
+  left: readonly T[],
+  sep: T,
+  right: readonly T[],
+): T[] {
+  const lLen = left.length;
+  const rLen = right.length;
+  const out = new Array<T>(lLen + 1 + rLen);
+  for (let i = 0; i < lLen; i++) {
+    out[i] = left[i]!;
+  }
+  out[lLen] = sep;
+  for (let i = 0; i < rLen; i++) {
+    out[lLen + 1 + i] = right[i]!;
+  }
+  return out;
+}
+
 function insertAt<T>(arr: T[], idx: number, item: T): void {
   const len = arr.length;
   if (idx === len) {
@@ -672,12 +775,22 @@ interface InsertScratch<K, V> {
   splitRight: BTreeNode<K, V> | null;
   promotedKey: K | undefined;
   inserted: boolean;
+  prevValue: V | undefined;
 }
 
 const SHARED_INSERT_SCRATCH: InsertScratch<unknown, unknown> = {
   splitRight: null,
   promotedKey: undefined,
   inserted: false,
+  prevValue: undefined,
+};
+
+interface DeleteScratch<V> {
+  prevValue: V | undefined;
+}
+
+const SHARED_DELETE_SCRATCH: DeleteScratch<unknown> = {
+  prevValue: undefined,
 };
 
 function readSplitRight<K, V>(
@@ -694,32 +807,75 @@ function insertIntoLeaf<K, V>(
   owner: number,
   scratch: InsertScratch<K, V>,
 ): LeafNode<K, V> {
-  const owned = node.owner === owner;
-  const targetKeys = owned ? node.keys : node.keys.slice();
-  const targetValues = owned ? node.values : node.values.slice();
-  insertAt(targetKeys, idx, key);
-  insertAt(targetValues, idx, value);
-  const nextLen = targetKeys.length;
-  if (nextLen <= MAX_LEAF_KEYS) {
-    scratch.splitRight = null;
-    if (owned) {
+  if (node.owner === owner) {
+    const targetKeys = node.keys;
+    const targetValues = node.values;
+    insertAt(targetKeys, idx, key);
+    insertAt(targetValues, idx, value);
+    const nextLen = targetKeys.length;
+    if (nextLen <= MAX_LEAF_KEYS) {
+      scratch.splitRight = null;
       node.count = nextLen;
       return node;
     }
-    return makeLeaf(owner, targetKeys, targetValues);
-  }
-  const mid = idx === nextLen - 1 ? MAX_LEAF_KEYS : nextLen >> 1;
-  const rightKeys = targetKeys.slice(mid);
-  const rightValues = targetValues.slice(mid);
-  targetKeys.length = mid;
-  targetValues.length = mid;
-  scratch.promotedKey = rightKeys[0]!;
-  scratch.splitRight = makeLeaf(owner, rightKeys, rightValues);
-  if (owned) {
+    const mid = idx === nextLen - 1 ? MAX_LEAF_KEYS : nextLen >> 1;
+    const rightKeys = targetKeys.slice(mid);
+    const rightValues = targetValues.slice(mid);
+    targetKeys.length = mid;
+    targetValues.length = mid;
+    scratch.promotedKey = rightKeys[0]!;
+    scratch.splitRight = makeLeaf(owner, rightKeys, rightValues);
     node.count = mid;
     return node;
   }
-  return makeLeaf(owner, targetKeys, targetValues);
+
+  const srcKeys = node.keys;
+  const srcValues = node.values;
+  const len = srcKeys.length;
+  const nextLen = len + 1;
+  if (nextLen <= MAX_LEAF_KEYS) {
+    scratch.splitRight = null;
+    return makeLeaf(
+      owner,
+      copyExactInsert(srcKeys, idx, key),
+      copyExactInsert(srcValues, idx, value),
+    );
+  }
+
+  const mid = idx === len ? MAX_LEAF_KEYS : nextLen >> 1;
+  const rightLen = nextLen - mid;
+  const leftKeys = new Array<K>(mid);
+  const leftValues = new Array<V>(mid);
+  const rightKeys = new Array<K>(rightLen);
+  const rightValues = new Array<V>(rightLen);
+  for (let i = 0; i < mid; i++) {
+    if (i < idx) {
+      leftKeys[i] = srcKeys[i]!;
+      leftValues[i] = srcValues[i]!;
+    } else if (i === idx) {
+      leftKeys[i] = key;
+      leftValues[i] = value;
+    } else {
+      leftKeys[i] = srcKeys[i - 1]!;
+      leftValues[i] = srcValues[i - 1]!;
+    }
+  }
+  for (let i = 0; i < rightLen; i++) {
+    const pos = mid + i;
+    if (pos < idx) {
+      rightKeys[i] = srcKeys[pos]!;
+      rightValues[i] = srcValues[pos]!;
+    } else if (pos === idx) {
+      rightKeys[i] = key;
+      rightValues[i] = value;
+    } else {
+      rightKeys[i] = srcKeys[pos - 1]!;
+      rightValues[i] = srcValues[pos - 1]!;
+    }
+  }
+  scratch.promotedKey = rightKeys[0]!;
+  scratch.splitRight = makeLeaf(owner, rightKeys, rightValues);
+  return makeLeaf(owner, leftKeys, leftValues);
 }
 
 function insertIntoInternal<K, V>(
@@ -729,51 +885,83 @@ function insertIntoInternal<K, V>(
   owner: number,
   scratch: InsertScratch<K, V>,
 ): InternalNode<K, V> {
-  const owned = node.owner === owner;
   const childSplitRight = scratch.splitRight;
   const nextCount = node.count + (scratch.inserted ? 1 : 0);
 
   if (childSplitRight === null) {
-    if (owned) {
+    if (node.owner === owner) {
       node.children[childIdx] = childNode;
       node.count = nextCount;
       return node;
     }
-    const newChildren = node.children.slice();
-    newChildren[childIdx] = childNode;
-    return makeInternal(owner, node.keys.slice(), newChildren, nextCount);
+    return makeInternal(
+      owner,
+      copyExact(node.keys),
+      copyExactReplace(node.children, childIdx, childNode),
+      nextCount,
+    );
   }
 
-  const targetKeys = owned ? node.keys : node.keys.slice();
-  const targetChildren = owned ? node.children : node.children.slice();
-  insertAt(targetKeys, childIdx, scratch.promotedKey!);
-  targetChildren[childIdx] = childNode;
-  insertAt(targetChildren, childIdx + 1, childSplitRight);
+  if (node.owner === owner) {
+    const targetKeys = node.keys;
+    const targetChildren = node.children;
+    insertAt(targetKeys, childIdx, scratch.promotedKey!);
+    targetChildren[childIdx] = childNode;
+    insertAt(targetChildren, childIdx + 1, childSplitRight);
 
-  if (targetChildren.length <= MAX_CHILDREN) {
-    scratch.splitRight = null;
-    if (owned) {
+    if (targetChildren.length <= MAX_CHILDREN) {
+      scratch.splitRight = null;
       node.count = nextCount;
       return node;
     }
-    return makeInternal(owner, targetKeys, targetChildren, nextCount);
-  }
 
-  const mid = targetKeys.length >> 1;
-  const promotedKey = targetKeys[mid]!;
-  const rightKeys = targetKeys.slice(mid + 1);
-  targetKeys.length = mid;
-  const rightChildren = targetChildren.slice(mid + 1);
-  targetChildren.length = mid + 1;
-  const leftCount = sumCounts(targetChildren);
-  const rightCount = nextCount - leftCount;
-  scratch.promotedKey = promotedKey;
-  scratch.splitRight = makeInternal(owner, rightKeys, rightChildren, rightCount);
-  if (owned) {
+    const mid = targetKeys.length >> 1;
+    const promotedKey = targetKeys[mid]!;
+    const rightKeys = targetKeys.slice(mid + 1);
+    targetKeys.length = mid;
+    const rightChildren = targetChildren.slice(mid + 1);
+    targetChildren.length = mid + 1;
+    const leftCount = sumCounts(targetChildren);
+    const rightCount = nextCount - leftCount;
+    scratch.promotedKey = promotedKey;
+    scratch.splitRight = makeInternal(
+      owner,
+      rightKeys,
+      rightChildren,
+      rightCount,
+    );
     node.count = leftCount;
     return node;
   }
-  return makeInternal(owner, targetKeys, targetChildren, leftCount);
+
+  const nextKeys = copyExactInsert(node.keys, childIdx, scratch.promotedKey!);
+  const nextChildren = copyExactInsertChild(
+    node.children,
+    childIdx,
+    childNode,
+    childSplitRight,
+  );
+
+  if (nextChildren.length <= MAX_CHILDREN) {
+    scratch.splitRight = null;
+    return makeInternal(owner, nextKeys, nextChildren, nextCount);
+  }
+
+  const mid = nextKeys.length >> 1;
+  const promotedKey = nextKeys[mid]!;
+  const leftKeys = copyExactSlice(nextKeys, 0, mid);
+  const rightKeys = copyExactSlice(nextKeys, mid + 1, nextKeys.length);
+  const leftChildren = copyExactSlice(nextChildren, 0, mid + 1);
+  const rightChildren = copyExactSlice(
+    nextChildren,
+    mid + 1,
+    nextChildren.length,
+  );
+  const leftCount = sumCounts(leftChildren);
+  const rightCount = nextCount - leftCount;
+  scratch.promotedKey = promotedKey;
+  scratch.splitRight = makeInternal(owner, rightKeys, rightChildren, rightCount);
+  return makeInternal(owner, leftKeys, leftChildren, leftCount);
 }
 
 function replaceLeafValue<K, V>(
@@ -786,9 +974,11 @@ function replaceLeafValue<K, V>(
     node.values[idx] = value;
     return node;
   }
-  const newValues = node.values.slice();
-  newValues[idx] = value;
-  return makeLeaf(owner, node.keys.slice(), newValues);
+  return makeLeaf(
+    owner,
+    copyExact(node.keys),
+    copyExactReplace(node.values, idx, value),
+  );
 }
 
 function removeFromLeaf<K, V>(
@@ -802,11 +992,11 @@ function removeFromLeaf<K, V>(
     node.count = node.keys.length;
     return node;
   }
-  const newKeys = node.keys.slice();
-  const newValues = node.values.slice();
-  newKeys.splice(idx, 1);
-  newValues.splice(idx, 1);
-  return makeLeaf(owner, newKeys, newValues);
+  return makeLeaf(
+    owner,
+    copyExactRemove(node.keys, idx),
+    copyExactRemove(node.values, idx),
+  );
 }
 
 function shrinkDeletedRoot<K, V>(
@@ -854,8 +1044,8 @@ function rebalanceAfterDelete<K, V>(
         movedVal = leftSib.values[leftSib.values.length - 1]!;
         children[childIdx - 1] = makeLeaf(
           owner,
-          leftSib.keys.slice(0, -1),
-          leftSib.values.slice(0, -1),
+          copyExactSlice(leftSib.keys, 0, leftSib.keys.length - 1),
+          copyExactSlice(leftSib.values, 0, leftSib.values.length - 1),
         );
       }
       child.keys.unshift(movedKey);
@@ -881,8 +1071,8 @@ function rebalanceAfterDelete<K, V>(
         promotedKey = leftSib.keys[leftSib.keys.length - 1]!;
         children[childIdx - 1] = makeInternal(
           owner,
-          leftSib.keys.slice(0, -1),
-          leftSib.children.slice(0, -1),
+          copyExactSlice(leftSib.keys, 0, leftSib.keys.length - 1),
+          copyExactSlice(leftSib.children, 0, leftSib.children.length - 1),
           leftSib.count - movedChild.count,
         );
       }
@@ -912,8 +1102,16 @@ function rebalanceAfterDelete<K, V>(
       } else {
         movedKey = rightSib.keys[0]!;
         movedVal = rightSib.values[0]!;
-        const nextRightKeys = rightSib.keys.slice(1);
-        const nextRightVals = rightSib.values.slice(1);
+        const nextRightKeys = copyExactSlice(
+          rightSib.keys,
+          1,
+          rightSib.keys.length,
+        );
+        const nextRightVals = copyExactSlice(
+          rightSib.values,
+          1,
+          rightSib.values.length,
+        );
         children[childIdx + 1] = makeLeaf(
           owner,
           nextRightKeys,
@@ -944,8 +1142,8 @@ function rebalanceAfterDelete<K, V>(
         promotedKey = rightSib.keys[0]!;
         children[childIdx + 1] = makeInternal(
           owner,
-          rightSib.keys.slice(1),
-          rightSib.children.slice(1),
+          copyExactSlice(rightSib.keys, 1, rightSib.keys.length),
+          copyExactSlice(rightSib.children, 1, rightSib.children.length),
           rightSib.count - movedChild.count,
         );
       }
@@ -972,8 +1170,8 @@ function rebalanceAfterDelete<K, V>(
     } else {
       merged = makeLeaf(
         owner,
-        [...left.keys, ...right.keys],
-        [...left.values, ...right.values],
+        copyExactConcat(left.keys, right.keys),
+        copyExactConcat(left.values, right.values),
       );
     }
   } else if (left.kind === "internal" && right.kind === "internal") {
@@ -985,8 +1183,8 @@ function rebalanceAfterDelete<K, V>(
     } else {
       merged = makeInternal(
         owner,
-        [...left.keys, sepKey, ...right.keys],
-        [...left.children, ...right.children],
+        copyExactConcatWithSep(left.keys, sepKey, right.keys),
+        copyExactConcat(left.children, right.children),
         left.count + right.count,
       );
     }
@@ -1014,9 +1212,12 @@ function updateInternalAfterDelete<K, V>(
     targetNode.children[childIdx] = nextChild;
     targetNode.count = nextCount;
   } else {
-    const newChildren = node.children.slice();
-    newChildren[childIdx] = nextChild;
-    targetNode = makeInternal(owner, node.keys.slice(), newChildren, nextCount);
+    targetNode = makeInternal(
+      owner,
+      copyExact(node.keys),
+      copyExactReplace(node.children, childIdx, nextChild),
+      nextCount,
+    );
   }
   return rebalanceAfterDelete(targetNode, childIdx, owner);
 }
@@ -1687,20 +1888,27 @@ export class StringBTree<V, K extends string = string> {
   }
 
   set(key: K, value: V): StringBTree<V, K> {
+    this.setAndGetPrev(key, value);
+    return this;
+  }
+
+  setAndGetPrev(key: K, value: V): V | undefined {
     if (this._root === null) {
       this._root = makeLeaf(this._owner, [key], [value]);
-      return this;
+      return undefined;
     }
     const scratch = SHARED_INSERT_SCRATCH as InsertScratch<K, V>;
     scratch.splitRight = null;
     scratch.promotedKey = undefined;
     scratch.inserted = false;
+    scratch.prevValue = undefined;
     try {
       const nextNode = this._insertNode(this._root, key, value, scratch);
+      const prev = scratch.prevValue;
       const right = readSplitRight(scratch);
       if (right === null) {
         this._root = nextNode;
-        return this;
+        return prev;
       }
       const promotedKey = scratch.promotedKey!;
       this._root = makeInternal(
@@ -1709,24 +1917,36 @@ export class StringBTree<V, K extends string = string> {
         [nextNode, right],
         nextNode.count + right.count,
       );
-      return this;
+      return prev;
     } finally {
       scratch.splitRight = null;
       scratch.promotedKey = undefined;
       scratch.inserted = false;
+      scratch.prevValue = undefined;
     }
   }
 
   delete(key: K): StringBTree<V, K> {
-    if (this._root === null) {
-      return this;
-    }
-    const nextRoot = this._deleteNode(this._root, key);
-    if (nextRoot === null) {
-      return this;
-    }
-    this._root = shrinkDeletedRoot(nextRoot);
+    this.deleteAndGetPrev(key);
     return this;
+  }
+
+  deleteAndGetPrev(key: K): V | undefined {
+    if (this._root === null) {
+      return undefined;
+    }
+    const scratch = SHARED_DELETE_SCRATCH as DeleteScratch<V>;
+    scratch.prevValue = undefined;
+    try {
+      const nextRoot = this._deleteNode(this._root, key, scratch);
+      if (nextRoot === null) {
+        return undefined;
+      }
+      this._root = shrinkDeletedRoot(nextRoot);
+      return scratch.prevValue;
+    } finally {
+      scratch.prevValue = undefined;
+    }
   }
 
   private _boundsInvalid(
@@ -1984,6 +2204,7 @@ export class StringBTree<V, K extends string = string> {
         if (idx < len && keys[idx] === key) {
           scratch.splitRight = null;
           scratch.inserted = false;
+          scratch.prevValue = node.values[idx];
           return replaceLeafValue(node, idx, value, owner);
         }
       }
@@ -2007,6 +2228,7 @@ export class StringBTree<V, K extends string = string> {
   private _deleteNode(
     node: BTreeNode<K, V>,
     key: K,
+    scratch: DeleteScratch<V>,
   ): BTreeNode<K, V> | null {
     const owner = this._owner;
 
@@ -2015,11 +2237,12 @@ export class StringBTree<V, K extends string = string> {
       if (idx >= node.keys.length || node.keys[idx] !== key) {
         return null;
       }
+      scratch.prevValue = node.values[idx];
       return removeFromLeaf(node, idx, owner);
     }
 
     const childIdx = strUpperBound(node.keys, key);
-    const nextChild = this._deleteNode(node.children[childIdx]!, key);
+    const nextChild = this._deleteNode(node.children[childIdx]!, key, scratch);
     if (nextChild === null) {
       return null;
     }

@@ -37,6 +37,7 @@ import {
 } from "convex/values";
 import type { PersistentDatabase } from "../engine/database.js";
 import {
+  RawMath,
   rawCreate,
   rawEntries,
   rawHasOwn,
@@ -355,14 +356,14 @@ async function signDeploymentJwt(
     );
   }
   validateDeploymentJwtAudience(claims);
-  const expiresIn = Math.floor(expiresInSeconds);
+  const expiresIn = RawMath.floor(expiresInSeconds);
   if (expiresIn > DEPLOYMENT_JWT_MAX_LIFETIME_SECONDS) {
     throw new Error(
       `expiresInSeconds must be between 1 second and ${DEPLOYMENT_JWT_MAX_LIFETIME_SECONDS} seconds`,
     );
   }
 
-  const issuedAt = Math.floor(Date.now() / 1000);
+  const issuedAt = RawMath.floor(Date.now() / 1000);
   const payload = {
     ...claims,
     iss: deploymentJwtIssuer(componentPath),
@@ -787,7 +788,7 @@ function decodeVectorFilterFromSyscall(raw: any): VectorFilterExpr {
 export interface FastRuntimeHooks {
   getDb(componentPath?: string): PersistentDatabase;
   getComponentInfo(componentPath: string): {
-    db: PersistentDatabase;
+    db: PersistentDatabase | null;
     modules: (path: string) => Promise<any>;
   };
   ensureComponentWritable(
@@ -1434,6 +1435,10 @@ function captureIfQueued(
 function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
   const { db, hooks, layer } = access;
   const reader = createFastDbReader(access);
+  const ensureWritable = () => hooks.ensureComponentWritable(db, layer);
+  const onReadExisting = (size: number) => {
+    hooks.getMetricsTracker()?.trackRead(size);
+  };
 
   async function insertDoc(
     tableName: string,
@@ -1486,21 +1491,22 @@ function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
       hooks.assertActiveLayer(layer);
     }
     try {
-      trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
-      if (typeof captured !== "object" || captured === null) {
-        throw new Error(
-          `Invalid argument \`value\` in \`db.${kind}\`, expected object but got '${typeof captured}': ${String(captured)}`,
-        );
-      }
-      hooks.ensureComponentWritable(db, layer);
       if (kind === "patch") {
         db.patch(
           table,
           id as string,
           captured as Record<string, Value | undefined>,
+          onReadExisting,
+          ensureWritable,
         );
       } else {
-        db.replace(table, id as string, captured as Record<string, Value>);
+        db.replace(
+          table,
+          id as string,
+          captured as Record<string, Value>,
+          onReadExisting,
+          ensureWritable,
+        );
       }
       hooks.getMetricsTracker()?.trackWrite(db.lastWriteSize);
     } finally {
@@ -1517,9 +1523,7 @@ function createFastDbWriter(access: QueryAccess, convexGlobal: ConvexGlobal) {
       ? await hooks.acquireLayerTurn(layer)
       : (hooks.assertActiveLayer(layer), null);
     try {
-      trackExistingDocRead(db, hooks.getMetricsTracker(), table, id as string);
-      hooks.ensureComponentWritable(db, layer);
-      db.delete(table, id as string);
+      db.delete(table, id as string, onReadExisting, ensureWritable);
       hooks.getMetricsTracker()?.trackWrite(0);
     } finally {
       release?.();
@@ -2209,7 +2213,10 @@ function createFastActionMeta(
   };
 }
 
-function createFastVectorSearch(db: PersistentDatabase) {
+function createFastVectorSearch(
+  db: PersistentDatabase,
+  hooks: FastRuntimeHooks,
+) {
   return async (tableName: string, indexName: string, query: any) => {
     validateArg(tableName, 1, "vectorSearch", "tableName");
     validateArg(indexName, 2, "vectorSearch", "indexName");
@@ -2226,11 +2233,13 @@ function createFastVectorSearch(db: PersistentDatabase) {
           .expr
       : null;
     const limit = query.limit ?? 10;
+    const includeUncommitted = hooks.getActiveLayerForCurrentFrame() !== null;
     return db.vectorSearch(
       tableName + "." + indexName,
       query.vector,
       filterExpr,
       limit,
+      includeUncommitted,
     );
   };
 }
@@ -2405,7 +2414,7 @@ export function createFastActionCtx(params: {
     ),
     scheduler: createFastActionScheduler(db, execCtx.componentPath, hooks),
     meta: createFastActionMeta(execCtx, visibility, reqMeta),
-    vectorSearch: createFastVectorSearch(db),
+    vectorSearch: createFastVectorSearch(db, hooks),
     runQuery: async (
       reference: FunctionReference<any, any, any, any>,
       args?: any,
@@ -2609,9 +2618,13 @@ export function createSyscallBridge(
         return await hooks.runInLayer(undefined, () => {
           const tracker = hooks.getMetricsTracker();
           const { table, id } = args;
-          trackExistingDocRead(db, tracker, table, id);
-          hooks.ensureComponentWritable(db);
-          db.delete(table, id);
+          const onReadExisting =
+            tracker !== null
+              ? (size: number) => tracker.trackRead(size)
+              : undefined;
+          db.delete(table, id, onReadExisting, () =>
+            hooks.ensureComponentWritable(db),
+          );
           tracker?.trackWrite(0);
           return codec.stringify({});
         });
@@ -2843,7 +2856,15 @@ export function createSyscallBridge(
           expressions === null
             ? null
             : decodeVectorFilterFromSyscall(expressions);
-        const results = db.vectorSearch(indexName, vector, expr, limit);
+        const includeUncommitted =
+          hooks.getActiveLayerForCurrentFrame() !== null;
+        const results = db.vectorSearch(
+          indexName,
+          vector,
+          expr,
+          limit,
+          includeUncommitted,
+        );
         return codec.stringify(convexToJson({ results }));
       }
       case "1.0/storageDelete": {
@@ -2985,7 +3006,7 @@ export function createSyscallBridge(
         if (op === "1.0/getServiceUrl") {
           return codec.stringify("https://ai-gateway.convex.test");
         }
-        const iat = Math.floor(Date.now() / 1000);
+        const iat = RawMath.floor(Date.now() / 1000);
         const header = base64UrlEncode(
           globalThis.JSON.stringify({ alg: "none", typ: "JWT" }),
         );

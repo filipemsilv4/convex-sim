@@ -868,6 +868,160 @@ describe("virtual clock, chronological stepping, and VirtualDate", () => {
     }
   });
 
+  test("finishAllScheduledFunctions returns immediately when only far-future real-timer jobs remain", async () => {
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 10_000,
+        label: "far-future-real",
+      });
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 0,
+        label: "immediate-real",
+      });
+
+      let calls = 0;
+      await t.finishAllScheduledFunctions(() => {
+        calls += 1;
+      });
+
+      expect(calls).toBeLessThan(10);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["immediate-real"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions skips idle spin under fake timers when only far-future real-timer jobs remain", async () => {
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 60_000,
+        label: "far-future-real-under-fake",
+      });
+
+      vi.useFakeTimers();
+      let calls = 0;
+      await t.finishAllScheduledFunctions(() => {
+        calls += 1;
+        vi.runAllTimers();
+      });
+
+      expect(calls).toBe(1);
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      t.dispose();
+    }
+  });
+
+  test("settleScheduledFunctions still throws on disposed or in-transaction instances with lazy null scheduler", async () => {
+    const t = createTest();
+    try {
+      await expect(
+        t.run(async () => {
+          await settleScheduledFunctions(t);
+        }),
+      ).rejects.toThrow(
+        "drainScheduled: cannot drain scheduled functions while a transaction is in progress.",
+      );
+      t.dispose();
+      await expect(settleScheduledFunctions(t)).rejects.toThrow(
+        "drainScheduled: cannot drain scheduled functions on a disposed instance.",
+      );
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("finishAllScheduledFunctions waits for concurrent in-flight mutation even with a far-future real timer pending", async () => {
+    const t = createTest();
+    try {
+      await t.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 60_000,
+        label: "far-future",
+      });
+
+      const mutP = t.run(async (ctx) => {
+        await Promise.resolve();
+        await ctx.scheduler.runAfter(0, internal.clock.recordTick, {
+          label: "near",
+          at: 1,
+        });
+      });
+
+      await t.finishAllScheduledFunctions(() => {});
+      await mutP;
+
+      const ticks = await t.query(api.clock.listTicks, {});
+      expect(ticks.map((r) => r.label)).toEqual(["near"]);
+    } finally {
+      t.dispose();
+    }
+  });
+
+  test("vi.resetModules while fake timers are active preserves real host timers for finishAllScheduledFunctions", async () => {
+    const resetMod = {
+      recordTick: internalMutationGeneric({
+        args: { label: v.string(), at: v.number() },
+        handler: async (ctx, args) => {
+          await ctx.db.insert("ticks", args);
+        },
+      }),
+      scheduleFutureTick: mutationGeneric({
+        args: { delayMs: v.number(), label: v.string() },
+        handler: async (ctx, { delayMs, label }) => {
+          await ctx.scheduler.runAfter(delayMs, internal.clock.recordTick, {
+            label,
+            at: delayMs,
+          });
+        },
+      }),
+      listTicks: queryGeneric({
+        args: {},
+        handler: async (ctx) => await ctx.db.query("ticks").collect(),
+      }),
+    };
+    const resetModules = {
+      "./convex/_generated/api.js": async () => ({}),
+      "./convex/clock.js": async () => resetMod,
+    };
+
+    vi.useFakeTimers();
+    vi.resetModules();
+    const { convexTest: reloadedConvexTest } = await import("../src/index.js");
+    const tFake = reloadedConvexTest(schema, resetModules);
+    let tReal: ReturnType<typeof reloadedConvexTest> | null = null;
+    try {
+      await tFake.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 5_000,
+        label: "fake-after-reset",
+      });
+      await tFake.finishAllScheduledFunctions(
+        () => vi.advanceTimersByTime(1_000),
+        1_000,
+      );
+      const fakeTicks = await tFake.query(api.clock.listTicks, {});
+      expect(fakeTicks.map((r) => r.label)).toEqual(["fake-after-reset"]);
+
+      vi.useRealTimers();
+      tReal = reloadedConvexTest(schema, resetModules);
+      await tReal.mutation(api.clock.scheduleFutureTick, {
+        delayMs: 10_000,
+        label: "real-far-after-reset",
+      });
+      await tReal.finishAllScheduledFunctions(() => {});
+      const realTicks = await tReal.query(api.clock.listTicks, {});
+      expect(realTicks).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      tReal?.dispose();
+      tFake.dispose();
+    }
+  });
+
   test("top-level accessor auth and request metadata stay isolated when called inside t.run() or mocked fetch() in an action", async () => {
     const t = createTest();
     const alice = t

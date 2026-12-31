@@ -1,6 +1,6 @@
 {
   "name": "convex-sim",
-  "version": "1.52.2",
+  "version": "1.52.3",
   "description": "High-performance drop-in replacement for convex-test with persistent CoW B+Trees, row-count-independent snapshot()/fork(), deterministic OCC t.race(), and differential verification against convex-local-backend.",
   "keywords": [
     "convex",

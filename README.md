@@ -16,12 +16,12 @@ server: { deps: { inline: ["convex-test", "convex-sim"] } }
 
 ## Benchmarks
 
-**Real-world drop-in (zero code changes):** `get-convex/agent` `durable.test.ts` (90 tests, full Vitest run with `--typecheck`). Lower is faster.
+**Real-world drop-in (zero code changes):** `get-convex/rag` (full suite, 119 tests, full Vitest run with `--typecheck`). Lower is faster.
 
 | Runner | Wall time | Relative time | Speedup |
 | --- | ---: | --- | ---: |
-| `convex-sim` | 2.01s | █████ | 4.04× |
-| `convex-test` | 8.13s | ████████████████████ | baseline |
+| `convex-sim` | 1.88s | ████▌ | 4.33× |
+| `convex-test` | 8.17s | ████████████████████ | baseline |
 
 **With `snapshot()` / `fork()`** (500-test `@convex-dev/workflow` suite in Node.js, seed once in `beforeAll` instead of per test):
 
@@ -149,43 +149,47 @@ Tested with zero edits to any repo code: `bench/oss-bench.mjs` swaps `convex-sim
 
 #### Repos targeting `convex-test@0.0.75` / `0.0.76` (2,584 / 2,584 active tests passing, 0 `--typecheck` errors)
 
-Real-world **Full-Suite Wall Time** ranges from **1.12× to 1.74× faster** (**1.23× to 2.09×** worker-sum `tests` time; **25.10s vs 38.86s** combined wall / **74.61s vs 145.43s** combined `tests`) across the 6 modern `get-convex/*` repos:
+Real-world **Full-Suite Wall Time** ranges from **1.15× to 4.33× faster** (**1.37× to 5.64×** worker-sum `tests` time; **16.41s vs 29.19s** combined wall / **53.60s vs 108.20s** combined `tests`) across the 6 modern `get-convex/*` repos:
 
 | Repository | Pinned | Tests | Wall time (stock -> sim) | Relative time | Speedup (wall / `tests`) |
 | --- | --- | ---: | ---: | --- | ---: |
-| [`get-convex/better-auth`](https://github.com/get-convex/better-auth) (`e6bbde4`) | `0.0.76` | 460 / 460 *(40 skipped)* | `6.04 s` -> `3.48 s` | `███████████▌░░░░░░░░` 58% | **1.74×** / **1.86×** |
-| [`get-convex/aggregate`](https://github.com/get-convex/aggregate) (`fcf1832`) | `0.0.76` | 128 / 128 | `2.33 s` -> `1.42 s` | `████████████▏░░░░░░░` 61% | **1.65×** / **2.07×** |
-| [`get-convex/rag`](https://github.com/get-convex/rag) (`9262dbc`) | `0.0.76` | 119 / 119 | `10.5 s` -> `6.51 s` | `████████████▍░░░░░░░` 62% | **1.62×** / **1.70×** |
-| [`get-convex/agent`](https://github.com/get-convex/agent) (`f0eb948`) | `0.0.75` | 1,393 / 1,393 | `15.6 s` -> `9.96 s` | `████████████▊░░░░░░░` 64% | **1.57×** / **2.09×** |
-| [`get-convex/workflow`](https://github.com/get-convex/workflow) (`c97c44b`) | `0.0.76` | 173 / 173 | `1.78 s` -> `1.45 s` | `████████████████▎░░░` 82% | **1.22×** / **1.46×** |
-| [`get-convex/workpool`](https://github.com/get-convex/workpool) (`e082377`) | `0.0.75` | 311 / 311 | `2.56 s` -> `2.29 s` | `█████████████████▉░░` 90% | **1.12×** / **1.23×** |
-| **Combined (6 repos)** | `0.0.75`+ | **2,584 / 2,584** | **`38.9 s` -> `25.1 s`** | `████████████▉░░░░░░░` 65% | **1.55×** / **1.95×** |
+| [`get-convex/rag`](https://github.com/get-convex/rag) (`9262dbc`) | `0.0.76` | 119 / 119 | `8.17 s` -> `1.88 s` | `████▌░░░░░░░░░░░░░░░` 23% | **4.33×** / **5.64×** |
+| [`get-convex/aggregate`](https://github.com/get-convex/aggregate) (`fcf1832`) | `0.0.76` | 128 / 128 | `2.08 s` -> `1.18 s` | `███████████▍░░░░░░░░` 57% | **1.77×** / **2.29×** |
+| [`get-convex/agent`](https://github.com/get-convex/agent) (`f0eb948`) | `0.0.75` | 1,393 / 1,393 | `12.4 s` -> `8.03 s` | `█████████████░░░░░░░` 65% | **1.54×** / **2.05×** |
+| [`get-convex/better-auth`](https://github.com/get-convex/better-auth) (`e6bbde4`) | `0.0.76` | 460 / 460 *(40 skipped)* | `3.21 s` -> `2.49 s` | `███████████████▌░░░░` 78% | **1.29×** / **1.37×** |
+| [`get-convex/workpool`](https://github.com/get-convex/workpool) (`e082377`) | `0.0.75` | 311 / 311 | `2.05 s` -> `1.68 s` | `████████████████▍░░░` 82% | **1.22×** / **1.46×** |
+| [`get-convex/workflow`](https://github.com/get-convex/workflow) (`c97c44b`) | `0.0.76` | 173 / 173 | `1.31 s` -> `1.14 s` | `█████████████████▍░░` 87% | **1.15×** / **1.44×** |
+| **Combined (6 repos)** | `0.0.75`+ | **2,584 / 2,584** | **`29.2 s` -> `16.4 s`** | `███████████▎░░░░░░░░` 56% | **1.78×** / **2.02×** |
 
 #### Older-baseline official repos (100% identical pass/fail counts vs stock `convex-test@0.0.76`)
 
 | Repository | Pinned | Tests | Wall time (`0.0.76` -> sim) | Relative time | Speedup vs `0.0.76` (wall / `tests`) |
 | --- | --- | ---: | ---: | --- | ---: |
-| [`get-convex/convex-helpers`](https://github.com/get-convex/convex-helpers) (`d7a2b73`) | `0.0.54` | 4,819 *(4,816 pass / 3 fail = `0.0.76`)* | `53.6 s` -> `26.6 s` *(pinned `61.2 s`)* | `█████████▉░░░░░░░░░░` 50% | **2.02×** / **1.74×** *(vs pinned: **2.30×** / **2.17×**)* |
-| [`get-convex/rate-limiter`](https://github.com/get-convex/rate-limiter) (`6a70fc5`) | `0.0.62` | 203 *(198 pass / 5 fail = `0.0.76`, 0 type errors)* | `1.26 s` -> `1.15 s` *(pinned `1.23 s`)* | `██████████████████▎░` 91% | **1.10×** / **1.77×** *(vs pinned: **1.07×** / **1.71×**)* |
+| [`get-convex/convex-helpers`](https://github.com/get-convex/convex-helpers) (`d7a2b73`) | `0.0.54` | 4,819 *(4,816 pass / 3 fail = `0.0.76`)* | `47.4 s` -> `22.2 s` *(pinned `42.5 s`)* | `█████████▍░░░░░░░░░░` 47% | **2.13×** / **1.86×** *(vs pinned: **1.91×** / **1.71×**)* |
+| [`get-convex/rate-limiter`](https://github.com/get-convex/rate-limiter) (`6a70fc5`) | `0.0.62` | 203 *(198 pass / 5 fail = `0.0.76`, 0 type errors)* | `1.14 s` -> `1.15 s` *(pinned `1.04 s`)* | `████████████████████` 101% | **0.99×** / **1.79×** *(vs pinned: **0.90×** / **1.68×**)* |
 
 #### Biggest single-file real-world wall-time drops (0-edit drop-in)
 
 ```text
-get-convex/agent          durable.test.ts (90 tests)
-  convex-test@0.0.75      ████████████████████████████████████████  8.13 s wall  (7.39 s tests)
-  convex-sim v1.52.0      █████████▉                                2.01 s wall  (1.27 s tests)  4.04× wall / 5.82× tests
-
 get-convex/rag            index.test.ts (14 tests)
-  convex-test@0.0.76      ████████████████████████████████████████ 22.51 s wall (13.13 s tests)
-  convex-sim v1.52.0      ██████████████▌                           8.18 s wall  (4.88 s tests)  2.75× wall / 2.69× tests
+  convex-test@0.0.76      ████████████████████████████████████████  7.97 s wall  (7.25 s tests)
+  convex-sim v1.52.3      █████████▌                                1.89 s wall  (1.11 s tests)  4.21× wall / 6.54× tests
+
+get-convex/agent          durable.test.ts (90 tests)
+  convex-test@0.0.75      ████████████████████████████████████████  7.68 s wall  (6.97 s tests)
+  convex-sim v1.52.3      ███████████▊                              2.26 s wall  (1.52 s tests)  3.40× wall / 4.59× tests
 
 get-convex/convex-helpers stream.property.test.ts (47 tests)
-  convex-test@0.0.76      ████████████████████████████████████████ 50.06 s wall (48.87 s tests)
-  convex-sim v1.52.0      █████████████████▋                       22.01 s wall (21.07 s tests)  2.27× wall / 2.32× tests
+  convex-test@0.0.76      ████████████████████████████████████████ 45.82 s wall (44.98 s tests)
+  convex-sim v1.52.3      █████████████████▌                       20.03 s wall (19.36 s tests)  2.29× wall / 2.32× tests
+
+get-convex/aggregate      worker.test.ts (43 tests)
+  convex-test@0.0.76      ████████████████████████████████████████  1.93 s wall  (1.28 s tests)
+  convex-sim v1.52.3      ████████████████████████▉                 1.20 s wall  (0.54 s tests)  1.61× wall / 2.36× tests
 
 get-convex/better-auth    adapter.test.ts (148 tests)
-  convex-test@0.0.76      ████████████████████████████████████████  2.60 s wall  (1.55 s tests)
-  convex-sim v1.52.0      █████████████████████████                 1.63 s wall  (0.66 s tests)  1.60× wall / 2.35× tests
+  convex-test@0.0.76      ████████████████████████████████████████  2.26 s wall  (1.41 s tests)
+  convex-sim v1.52.3      █████████████████████████▋                1.45 s wall  (0.58 s tests)  1.56× wall / 2.41× tests
 ```
 
 Full machine-recorded OSS data lives in [bench/oss-results.json](https://github.com/filipemsilv4/convex-sim/blob/main/bench/oss-results.json), and methodology + reproduction commands (`pnpm bench:oss` and `pnpm bench`) are in [bench/README.md](https://github.com/filipemsilv4/convex-sim/blob/main/bench/README.md).

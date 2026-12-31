@@ -1,13 +1,13 @@
 {
   "env": {
-    "timestamp": "2026-12-25T23:10:55.040Z",
+    "timestamp": "2026-12-31T13:37:48.806Z",
     "nodeVersion": "v24.18.0",
     "platform": "darwin-arm64",
     "osRelease": "27.2.0",
     "cpuModel": "Apple M1 Pro",
     "cpuCores": 10,
     "totalMemoryGb": 16,
-    "convexSimVersion": "1.52.0",
+    "convexSimVersion": "1.52.3",
     "convexTestTargetVersion": "0.0.76",
     "warmups": 1,
     "timedRuns": 3,
@@ -76,17 +76,17 @@
             "skipped": 0,
             "total": 1393
           },
-          "wallMsMedian": 15641.89,
+          "wallMsMedian": 12368,
           "wallMsSamples": [
-            15641.89,
-            16102.74,
-            14491.57
+            11751.43,
+            12668.93,
+            12368
           ],
-          "testsMsMedian": 105930,
+          "testsMsMedian": 82947,
           "testsMsSamples": [
-            105930,
-            109398,
-            96653
+            78004,
+            87184,
+            82947
           ]
         },
         "sim": {
@@ -103,26 +103,26 @@
             "skipped": 0,
             "total": 1393
           },
-          "wallMsMedian": 9962.68,
+          "wallMsMedian": 8033.07,
           "wallMsSamples": [
-            9323.85,
-            13029.37,
-            9962.68
+            9553.12,
+            8033.07,
+            7592.71
           ],
-          "testsMsMedian": 50660,
+          "testsMsMedian": 40377,
           "testsMsSamples": [
-            45783,
-            53646,
-            50660
+            50280,
+            40377,
+            37295
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.57,
-          "tests": 2.09
+          "wall": 1.54,
+          "tests": 2.05
         },
         "speedupVsBaseline076": {
-          "wall": 1.57,
-          "tests": 2.09
+          "wall": 1.54,
+          "tests": 2.05
         }
       },
       "hotspot": {
@@ -141,17 +141,17 @@
             "skipped": 0,
             "total": 90
           },
-          "wallMsMedian": 8133.65,
+          "wallMsMedian": 7679.98,
           "wallMsSamples": [
-            8133.65,
-            8163.32,
-            8101.38
+            7844.28,
+            7634.76,
+            7679.98
           ],
-          "testsMsMedian": 7391,
+          "testsMsMedian": 6970,
           "testsMsSamples": [
-            7392,
-            7391,
-            7385
+            7109,
+            6942,
+            6970
           ]
         },
         "sim": {
@@ -168,26 +168,26 @@
             "skipped": 0,
             "total": 90
           },
-          "wallMsMedian": 2012.23,
+          "wallMsMedian": 2259.33,
           "wallMsSamples": [
-            2053.86,
-            1999.34,
-            2012.23
+            2208.3,
+            2295.39,
+            2259.33
           ],
-          "testsMsMedian": 1270,
+          "testsMsMedian": 1517,
           "testsMsSamples": [
-            1311,
-            1268,
-            1270
+            1476,
+            1517,
+            1520
           ]
         },
         "speedupVsPinned": {
-          "wall": 4.04,
-          "tests": 5.82
+          "wall": 3.4,
+          "tests": 4.59
         },
         "speedupVsBaseline076": {
-          "wall": 4.04,
-          "tests": 5.82
+          "wall": 3.4,
+          "tests": 4.59
         }
       }
     },
@@ -253,17 +253,17 @@
             "skipped": 0,
             "total": 128
           },
-          "wallMsMedian": 2333.64,
+          "wallMsMedian": 2081.89,
           "wallMsSamples": [
-            2289.43,
-            2506.39,
-            2333.64
+            2270.02,
+            2081.89,
+            2042.64
           ],
-          "testsMsMedian": 2437,
+          "testsMsMedian": 2129,
           "testsMsSamples": [
-            2322,
-            2444,
-            2437
+            2550,
+            2103,
+            2129
           ]
         },
         "sim": {
@@ -280,26 +280,26 @@
             "skipped": 0,
             "total": 128
           },
-          "wallMsMedian": 1418.19,
+          "wallMsMedian": 1179.09,
           "wallMsSamples": [
-            1418.19,
-            1394.34,
-            1442.94
+            1169.13,
+            1179.09,
+            1207.02
           ],
-          "testsMsMedian": 1180,
+          "testsMsMedian": 930,
           "testsMsSamples": [
-            1113,
-            1181,
-            1180
+            930,
+            960,
+            922
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.65,
-          "tests": 2.07
+          "wall": 1.77,
+          "tests": 2.29
         },
         "speedupVsBaseline076": {
-          "wall": 1.65,
-          "tests": 2.07
+          "wall": 1.77,
+          "tests": 2.29
         }
       },
       "hotspot": {
@@ -318,17 +318,17 @@
             "skipped": 0,
             "total": 43
           },
-          "wallMsMedian": 1930.68,
+          "wallMsMedian": 1933.43,
           "wallMsSamples": [
-            1930.68,
-            1944.57,
-            1922.37
+            1933.43,
+            2032.26,
+            1898.72
           ],
-          "testsMsMedian": 1292,
+          "testsMsMedian": 1280,
           "testsMsSamples": [
-            1269,
-            1294,
-            1292
+            1283,
+            1261,
+            1280
           ]
         },
         "sim": {
@@ -345,26 +345,26 @@
             "skipped": 0,
             "total": 43
           },
-          "wallMsMedian": 1555.9,
+          "wallMsMedian": 1199.86,
           "wallMsSamples": [
-            1555.9,
-            1461.04,
-            1580.29
+            1180.48,
+            1199.86,
+            1353.64
           ],
-          "testsMsMedian": 712,
+          "testsMsMedian": 542,
           "testsMsSamples": [
-            813,
-            712,
-            564
+            542,
+            558,
+            493
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.24,
-          "tests": 1.81
+          "wall": 1.61,
+          "tests": 2.36
         },
         "speedupVsBaseline076": {
-          "wall": 1.24,
-          "tests": 1.81
+          "wall": 1.61,
+          "tests": 2.36
         }
       }
     },
@@ -430,17 +430,17 @@
             "skipped": 0,
             "total": 119
           },
-          "wallMsMedian": 10516.48,
+          "wallMsMedian": 8168.08,
           "wallMsSamples": [
-            10551.67,
-            10516.48,
-            9626.09
+            8355.45,
+            8168.08,
+            8071.82
           ],
-          "testsMsMedian": 9547,
+          "testsMsMedian": 7783,
           "testsMsSamples": [
-            10017,
-            9547,
-            9305
+            7847,
+            7783,
+            7684
           ]
         },
         "sim": {
@@ -457,26 +457,26 @@
             "skipped": 0,
             "total": 119
           },
-          "wallMsMedian": 6505.28,
+          "wallMsMedian": 1884.87,
           "wallMsSamples": [
-            6505.28,
-            6283.73,
-            7538.48
+            1940.11,
+            1807.23,
+            1884.87
           ],
-          "testsMsMedian": 5614,
+          "testsMsMedian": 1379,
           "testsMsSamples": [
-            4533,
-            6171,
-            5614
+            1444,
+            1379,
+            1367
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.62,
-          "tests": 1.7
+          "wall": 4.33,
+          "tests": 5.64
         },
         "speedupVsBaseline076": {
-          "wall": 1.62,
-          "tests": 1.7
+          "wall": 4.33,
+          "tests": 5.64
         }
       },
       "hotspot": {
@@ -495,17 +495,17 @@
             "skipped": 0,
             "total": 14
           },
-          "wallMsMedian": 22508.76,
+          "wallMsMedian": 7965.96,
           "wallMsSamples": [
-            9963.62,
-            28524.16,
-            22508.76
+            8014.51,
+            7965.96,
+            7938.77
           ],
-          "testsMsMedian": 13135,
+          "testsMsMedian": 7251,
           "testsMsSamples": [
-            8448,
-            27192,
-            13135
+            7294,
+            7251,
+            7238
           ]
         },
         "sim": {
@@ -522,26 +522,26 @@
             "skipped": 0,
             "total": 14
           },
-          "wallMsMedian": 8175.16,
+          "wallMsMedian": 1891.46,
           "wallMsSamples": [
-            6365.23,
-            8219.34,
-            8175.16
+            1937.7,
+            1771.42,
+            1891.46
           ],
-          "testsMsMedian": 4881,
+          "testsMsMedian": 1109,
           "testsMsSamples": [
-            2975,
-            4881,
-            5772
+            1109,
+            1028,
+            1112
           ]
         },
         "speedupVsPinned": {
-          "wall": 2.75,
-          "tests": 2.69
+          "wall": 4.21,
+          "tests": 6.54
         },
         "speedupVsBaseline076": {
-          "wall": 2.75,
-          "tests": 2.69
+          "wall": 4.21,
+          "tests": 6.54
         }
       }
     },
@@ -607,17 +607,17 @@
             "skipped": 40,
             "total": 500
           },
-          "wallMsMedian": 6036.18,
+          "wallMsMedian": 3208.04,
           "wallMsSamples": [
-            8060.76,
-            6036.18,
-            5376.51
+            3208.04,
+            2827.32,
+            3389.5
           ],
-          "testsMsMedian": 16791,
+          "testsMsMedian": 8424,
           "testsMsSamples": [
-            26924,
-            16791,
-            13175
+            8424,
+            7376,
+            8720
           ]
         },
         "sim": {
@@ -634,26 +634,26 @@
             "skipped": 40,
             "total": 500
           },
-          "wallMsMedian": 3475.85,
+          "wallMsMedian": 2492.35,
           "wallMsSamples": [
-            3475.85,
-            3589.73,
-            3388.99
+            2492.35,
+            2261.84,
+            2511.55
           ],
-          "testsMsMedian": 9047,
+          "testsMsMedian": 6147,
           "testsMsSamples": [
-            8875,
-            9387,
-            9047
+            6147,
+            5964,
+            6838
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.74,
-          "tests": 1.86
+          "wall": 1.29,
+          "tests": 1.37
         },
         "speedupVsBaseline076": {
-          "wall": 1.74,
-          "tests": 1.86
+          "wall": 1.29,
+          "tests": 1.37
         }
       },
       "hotspot": {
@@ -672,17 +672,17 @@
             "skipped": 33,
             "total": 181
           },
-          "wallMsMedian": 2604.01,
+          "wallMsMedian": 2264.49,
           "wallMsSamples": [
-            2872.22,
-            2604.01,
-            2425.15
+            2357.89,
+            2246.86,
+            2264.49
           ],
-          "testsMsMedian": 1548,
+          "testsMsMedian": 1411,
           "testsMsSamples": [
-            1784,
-            1548,
-            1437
+            1437,
+            1339,
+            1411
           ]
         },
         "sim": {
@@ -699,26 +699,26 @@
             "skipped": 33,
             "total": 181
           },
-          "wallMsMedian": 1628.6,
+          "wallMsMedian": 1453.45,
           "wallMsSamples": [
-            1626.98,
-            1628.6,
-            1716.65
+            1447.39,
+            1643.62,
+            1453.45
           ],
-          "testsMsMedian": 660,
+          "testsMsMedian": 585,
           "testsMsSamples": [
-            656,
-            660,
-            721
+            585,
+            707,
+            577
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.6,
-          "tests": 2.35
+          "wall": 1.56,
+          "tests": 2.41
         },
         "speedupVsBaseline076": {
-          "wall": 1.6,
-          "tests": 2.35
+          "wall": 1.56,
+          "tests": 2.41
         }
       }
     },
@@ -784,17 +784,17 @@
             "skipped": 0,
             "total": 311
           },
-          "wallMsMedian": 2557.2,
+          "wallMsMedian": 2046.38,
           "wallMsSamples": [
-            2623.49,
-            2557.2,
-            2506.34
+            2046.38,
+            1992.28,
+            2291.84
           ],
-          "testsMsMedian": 6110,
+          "testsMsMedian": 4048,
           "testsMsSamples": [
-            6301,
-            6110,
-            5620
+            4048,
+            4010,
+            5936
           ]
         },
         "sim": {
@@ -811,26 +811,26 @@
             "skipped": 0,
             "total": 311
           },
-          "wallMsMedian": 2291.44,
+          "wallMsMedian": 1679.89,
           "wallMsSamples": [
-            2513.76,
-            2291.44,
-            2036.3
+            1676.43,
+            1679.89,
+            1759.27
           ],
-          "testsMsMedian": 4961,
+          "testsMsMedian": 2769,
           "testsMsSamples": [
-            5389,
-            4961,
-            4143
+            2503,
+            2769,
+            2817
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.12,
-          "tests": 1.23
+          "wall": 1.22,
+          "tests": 1.46
         },
         "speedupVsBaseline076": {
-          "wall": 1.12,
-          "tests": 1.23
+          "wall": 1.22,
+          "tests": 1.46
         }
       },
       "hotspot": {
@@ -849,17 +849,17 @@
             "skipped": 0,
             "total": 78
           },
-          "wallMsMedian": 1852.41,
+          "wallMsMedian": 1717.51,
           "wallMsSamples": [
-            2257.76,
-            1852.41,
-            1828.93
+            1697.43,
+            1795.23,
+            1717.51
           ],
-          "testsMsMedian": 1205,
+          "testsMsMedian": 1156,
           "testsMsSamples": [
-            1253,
-            1205,
-            1195
+            1141,
+            1168,
+            1156
           ]
         },
         "sim": {
@@ -876,25 +876,25 @@
             "skipped": 0,
             "total": 78
           },
-          "wallMsMedian": 1625.69,
+          "wallMsMedian": 1482.93,
           "wallMsSamples": [
-            1626.23,
-            1625.69,
-            1558.78
+            1444.61,
+            1482.93,
+            1487.76
           ],
-          "testsMsMedian": 920,
+          "testsMsMedian": 880,
           "testsMsSamples": [
-            955,
-            920,
-            902
+            880,
+            883,
+            877
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.14,
+          "wall": 1.16,
           "tests": 1.31
         },
         "speedupVsBaseline076": {
-          "wall": 1.14,
+          "wall": 1.16,
           "tests": 1.31
         }
       }
@@ -961,17 +961,17 @@
             "skipped": 0,
             "total": 173
           },
-          "wallMsMedian": 1776.48,
+          "wallMsMedian": 1313.33,
           "wallMsSamples": [
-            1699.79,
-            1780.91,
-            1776.48
+            1373.2,
+            1263.19,
+            1313.33
           ],
-          "testsMsMedian": 4614,
+          "testsMsMedian": 2871,
           "testsMsSamples": [
-            4550,
-            4987,
-            4614
+            2871,
+            2750,
+            2989
           ]
         },
         "sim": {
@@ -988,26 +988,26 @@
             "skipped": 0,
             "total": 173
           },
-          "wallMsMedian": 1451.15,
+          "wallMsMedian": 1139.17,
           "wallMsSamples": [
-            1421.23,
-            1451.15,
-            1494.26
+            1194.59,
+            1090.86,
+            1139.17
           ],
-          "testsMsMedian": 3150,
+          "testsMsMedian": 2000,
           "testsMsSamples": [
-            3080,
-            3150,
-            3559
+            1902,
+            2000,
+            2358
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.22,
-          "tests": 1.46
+          "wall": 1.15,
+          "tests": 1.44
         },
         "speedupVsBaseline076": {
-          "wall": 1.22,
-          "tests": 1.46
+          "wall": 1.15,
+          "tests": 1.44
         }
       },
       "hotspot": {
@@ -1026,17 +1026,17 @@
             "skipped": 0,
             "total": 30
           },
-          "wallMsMedian": 1169.69,
+          "wallMsMedian": 1044.13,
           "wallMsSamples": [
-            1183.78,
-            1169.69,
-            1160.09
+            1119.71,
+            1016.66,
+            1044.13
           ],
-          "testsMsMedian": 494,
+          "testsMsMedian": 457,
           "testsMsSamples": [
-            517,
-            491,
-            494
+            460,
+            447,
+            457
           ]
         },
         "sim": {
@@ -1053,26 +1053,26 @@
             "skipped": 0,
             "total": 30
           },
-          "wallMsMedian": 972.61,
+          "wallMsMedian": 794.78,
           "wallMsSamples": [
-            972.61,
-            962.64,
-            981.79
+            794.78,
+            759.44,
+            815.66
           ],
-          "testsMsMedian": 293,
+          "testsMsMedian": 158,
           "testsMsSamples": [
-            293,
-            287,
-            296
+            176,
+            151,
+            158
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.2,
-          "tests": 1.69
+          "wall": 1.31,
+          "tests": 2.89
         },
         "speedupVsBaseline076": {
-          "wall": 1.2,
-          "tests": 1.69
+          "wall": 1.31,
+          "tests": 2.89
         }
       }
     },
@@ -1154,17 +1154,17 @@
             "skipped": 1,
             "total": 4820
           },
-          "wallMsMedian": 61154.41,
+          "wallMsMedian": 42525.67,
           "wallMsSamples": [
-            51585.71,
-            70801.72,
-            61154.41
+            42525.67,
+            41984.37,
+            42875.45
           ],
-          "testsMsMedian": 80130,
+          "testsMsMedian": 50009,
           "testsMsSamples": [
-            67248,
-            82997,
-            80130
+            50009,
+            49242,
+            50978
           ]
         },
         "stock076": {
@@ -1181,17 +1181,17 @@
             "skipped": 1,
             "total": 4820
           },
-          "wallMsMedian": 53630.82,
+          "wallMsMedian": 47354.89,
           "wallMsSamples": [
-            53419.46,
-            53630.82,
-            53790.72
+            47354.89,
+            46917.55,
+            48687.29
           ],
-          "testsMsMedian": 64286,
+          "testsMsMedian": 54347,
           "testsMsSamples": [
-            64286,
-            64175,
-            65128
+            54347,
+            53785,
+            55568
           ]
         },
         "sim": {
@@ -1208,26 +1208,26 @@
             "skipped": 1,
             "total": 4820
           },
-          "wallMsMedian": 26597.09,
+          "wallMsMedian": 22233.92,
           "wallMsSamples": [
-            25697.98,
-            26597.09,
-            26703.1
+            22233.92,
+            22410.97,
+            22122.1
           ],
-          "testsMsMedian": 36987,
+          "testsMsMedian": 29292,
           "testsMsSamples": [
-            34866,
-            37696,
-            36987
+            29256,
+            29899,
+            29292
           ]
         },
         "speedupVsPinned": {
-          "wall": 2.3,
-          "tests": 2.17
+          "wall": 1.91,
+          "tests": 1.71
         },
         "speedupVsBaseline076": {
-          "wall": 2.02,
-          "tests": 1.74
+          "wall": 2.13,
+          "tests": 1.86
         }
       },
       "hotspot": {
@@ -1246,17 +1246,17 @@
             "skipped": 0,
             "total": 47
           },
-          "wallMsMedian": 44919.17,
+          "wallMsMedian": 42178.18,
           "wallMsSamples": [
-            44919.17,
-            45268.34,
-            44373.68
+            43150.63,
+            41715.04,
+            42178.18
           ],
-          "testsMsMedian": 43974,
+          "testsMsMedian": 41314,
           "testsMsSamples": [
-            43974,
-            44074,
-            43448
+            42433,
+            41009,
+            41314
           ]
         },
         "stock076": {
@@ -1273,17 +1273,17 @@
             "skipped": 0,
             "total": 47
           },
-          "wallMsMedian": 50059.35,
+          "wallMsMedian": 45818.67,
           "wallMsSamples": [
-            49387.06,
-            50630.57,
-            50059.35
+            45818.67,
+            45435.9,
+            47137.27
           ],
-          "testsMsMedian": 48867,
+          "testsMsMedian": 44981,
           "testsMsSamples": [
-            48365,
-            49551,
-            48867
+            44981,
+            44775,
+            46245
           ]
         },
         "sim": {
@@ -1300,25 +1300,25 @@
             "skipped": 0,
             "total": 47
           },
-          "wallMsMedian": 22009.68,
+          "wallMsMedian": 20033.61,
           "wallMsSamples": [
-            21892.55,
-            22009.68,
-            22838.95
+            20192.8,
+            19955.79,
+            20033.61
           ],
-          "testsMsMedian": 21069,
+          "testsMsMedian": 19359,
           "testsMsSamples": [
-            20958,
-            21069,
-            21852
+            19510,
+            19105,
+            19359
           ]
         },
         "speedupVsPinned": {
-          "wall": 2.04,
-          "tests": 2.09
+          "wall": 2.11,
+          "tests": 2.13
         },
         "speedupVsBaseline076": {
-          "wall": 2.27,
+          "wall": 2.29,
           "tests": 2.32
         }
       }
@@ -1401,17 +1401,17 @@
             "skipped": 0,
             "total": 203
           },
-          "wallMsMedian": 1231.38,
+          "wallMsMedian": 1040.58,
           "wallMsSamples": [
-            1231.38,
-            1329.74,
-            1221.08
+            1040.58,
+            1065.9,
+            1038.71
           ],
-          "testsMsMedian": 676,
+          "testsMsMedian": 570,
           "testsMsSamples": [
-            670,
-            744,
-            676
+            574,
+            559,
+            570
           ]
         },
         "stock076": {
@@ -1428,17 +1428,17 @@
             "skipped": 0,
             "total": 203
           },
-          "wallMsMedian": 1260.37,
+          "wallMsMedian": 1135.35,
           "wallMsSamples": [
-            1260.37,
-            1245.59,
-            1264.6
+            1100.02,
+            1200.29,
+            1135.35
           ],
-          "testsMsMedian": 698,
+          "testsMsMedian": 610,
           "testsMsSamples": [
-            698,
-            697,
-            703
+            593,
+            633,
+            610
           ]
         },
         "sim": {
@@ -1455,26 +1455,26 @@
             "skipped": 0,
             "total": 203
           },
-          "wallMsMedian": 1148.37,
+          "wallMsMedian": 1150.1,
           "wallMsSamples": [
-            1135.59,
-            1243.07,
-            1148.37
+            1150.1,
+            1040,
+            1225.91
           ],
-          "testsMsMedian": 395,
+          "testsMsMedian": 340,
           "testsMsSamples": [
-            392,
-            411,
-            395
+            362,
+            340,
+            332
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.07,
-          "tests": 1.71
+          "wall": 0.9,
+          "tests": 1.68
         },
         "speedupVsBaseline076": {
-          "wall": 1.1,
-          "tests": 1.77
+          "wall": 0.99,
+          "tests": 1.79
         }
       },
       "hotspot": {
@@ -1493,17 +1493,17 @@
             "skipped": 0,
             "total": 15
           },
-          "wallMsMedian": 1050.34,
+          "wallMsMedian": 959.16,
           "wallMsSamples": [
-            1040.44,
-            1052.98,
-            1050.34
+            958.47,
+            973.41,
+            959.16
           ],
-          "testsMsMedian": 318,
+          "testsMsMedian": 291,
           "testsMsSamples": [
-            313,
-            320,
-            318
+            292,
+            290,
+            291
           ]
         },
         "stock076": {
@@ -1520,17 +1520,17 @@
             "skipped": 0,
             "total": 15
           },
-          "wallMsMedian": 1067.39,
+          "wallMsMedian": 974.97,
           "wallMsSamples": [
-            1067.39,
-            1074.26,
-            1051.28
+            981.55,
+            971.65,
+            974.97
           ],
-          "testsMsMedian": 342,
+          "testsMsMedian": 315,
           "testsMsSamples": [
-            342,
-            347,
-            336
+            317,
+            313,
+            315
           ]
         },
         "sim": {
@@ -1547,26 +1547,26 @@
             "skipped": 0,
             "total": 15
           },
-          "wallMsMedian": 875.17,
+          "wallMsMedian": 790.66,
           "wallMsSamples": [
-            887.91,
-            875.17,
-            867.53
+            780.19,
+            864.41,
+            790.66
           ],
-          "testsMsMedian": 131,
+          "testsMsMedian": 114,
           "testsMsSamples": [
-            136,
-            131,
-            131
+            114,
+            118,
+            110
           ]
         },
         "speedupVsPinned": {
-          "wall": 1.2,
-          "tests": 2.43
+          "wall": 1.21,
+          "tests": 2.55
         },
         "speedupVsBaseline076": {
-          "wall": 1.22,
-          "tests": 2.61
+          "wall": 1.23,
+          "tests": 2.76
         }
       }
     }
